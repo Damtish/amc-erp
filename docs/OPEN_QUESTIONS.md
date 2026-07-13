@@ -23,6 +23,8 @@
 | Meaning of "by boss" on the Registrar dashboard | Could mean batch, but must not be assumed. |
 | Complete department, program, branch, section, and intake lists | Needed for permissions, filters, and imports. |
 | Exact executive cross-department access scope | Needed to define which executive roles can drill into both portals. |
+| Exact duplicate-matching key for periodic payment imports | Needed to confirm which imported rows count as duplicates versus new obligations. |
+| Whether source status "Pending" should always remain a warning | Needed to keep the prototype aligned with the college's final import rules. |
 
 ## Additional Notes
 

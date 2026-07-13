@@ -38,7 +38,7 @@ const navItems: NavItem[] = [
   { key: "students", label: "Students", href: "/dashboard/students", icon: "students" },
   { key: "fee-management", label: "Fee Management", icon: "fee-management" },
   { key: "payments", label: "Payments", icon: "payments" },
-  { key: "payment-imports", label: "Payment Imports", icon: "payment-imports" },
+  { key: "payment-imports", label: "Payment Imports", href: "/dashboard/payment-imports", icon: "payment-imports" },
   { key: "reconciliation", label: "Reconciliation", icon: "reconciliation" },
   { key: "approvals", label: "Approvals", icon: "approvals" },
   { key: "reports", label: "Reports", icon: "reports" },
@@ -49,6 +49,7 @@ const navItems: NavItem[] = [
 const pageTitleByPath: Record<string, string> = {
   "/dashboard": "Finance Dashboard",
   "/dashboard/students": "Finance Students",
+  "/dashboard/payment-imports": "Payment Imports",
 };
 
 const sidebarStorageKey = "amc-erp-finance-sidebar-collapsed";

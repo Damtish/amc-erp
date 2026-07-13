@@ -71,6 +71,19 @@ The sample file may be named `.xls` while internally being an Excel 2007+ workbo
 - Treat blank date represented as `--` as a source value that needs review.
 - Do not assume `Grade` is only a grade value if it appears to combine program and intake year.
 
+### Finance Import Workflow
+
+- Detect the real workbook structure before parsing. Do not trust the filename extension alone.
+- Read every worksheet and every source row that matches the known profile.
+- Preserve raw values exactly as uploaded and create normalized values separately for matching.
+- Show the detected column mapping before posting.
+- Classify each row as valid, warning, error, or duplicate.
+- Do not silently skip rows.
+- Keep imports atomic: the complete approved batch posts or nothing posts.
+- Reconcile source row counts, accepted rows, duplicates, warnings, and monetary totals before submission.
+- Allow a downloadable reconciliation report for the full batch.
+- Keep the import profile permission-controlled and separate from Registrar data.
+
 ## Reconciliation Expectations
 
 - Source row count
@@ -79,4 +92,3 @@ The sample file may be named `.xls` while internally being an Excel 2007+ workbo
 - Duplicate row count
 - Monetary totals from the source and from imported records
 - Row-level error details
-

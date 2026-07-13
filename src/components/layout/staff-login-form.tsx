@@ -1,19 +1,40 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 
 import { BrandLockup } from "@/components/ui/brand-lockup";
 import { LabeledField } from "@/components/ui/labeled-field";
 
 export function StaffLoginForm() {
+  const router = useRouter();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const errorRef = useRef<HTMLDivElement | null>(null);
   const currentYear = new Date().getFullYear();
 
+  useEffect(() => {
+    if (errorMessage) {
+      errorRef.current?.focus();
+    }
+  }, [errorMessage]);
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    // TODO: Wire up real authentication once the backend contract is ready.
     event.preventDefault();
+
+    if (!username.trim() || !password.trim()) {
+      setIsSigningIn(false);
+      setErrorMessage("Enter your username and password.");
+      return;
+    }
+
+    // TODO: Real authentication and route protection must be implemented before production.
+    setErrorMessage("");
+    setIsSigningIn(true);
+    router.push("/dashboard");
   }
 
   return (
@@ -52,6 +73,18 @@ export function StaffLoginForm() {
               </div>
 
               <form className="space-y-5" onSubmit={handleSubmit} noValidate>
+                {errorMessage ? (
+                  <div
+                    ref={errorRef}
+                    role="alert"
+                    aria-live="assertive"
+                    tabIndex={-1}
+                    className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-800 outline-none focus-visible:ring-2 focus-visible:ring-rose-300/80"
+                  >
+                    {errorMessage}
+                  </div>
+                ) : null}
+
                 <LabeledField
                   id="username"
                   label="Username"
@@ -145,9 +178,10 @@ export function StaffLoginForm() {
 
                 <button
                   type="submit"
-                  className="inline-flex w-full items-center justify-center rounded-2xl bg-amber-400 px-4 py-3.5 text-sm font-semibold text-slate-950 transition hover:bg-amber-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/80 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+                  disabled={isSigningIn}
+                  className="inline-flex w-full items-center justify-center rounded-2xl bg-amber-400 px-4 py-3.5 text-sm font-semibold text-slate-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:bg-amber-200 disabled:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/80 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
                 >
-                  Sign In
+                  {isSigningIn ? "Signing in..." : "Sign In"}
                 </button>
               </form>
             </div>

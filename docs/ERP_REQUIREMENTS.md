@@ -104,6 +104,18 @@ This project will become a complete ERP and school management system for Africa 
 - Unmatched transactions
 - Monthly trends
 
+### Finance Import Workflow
+
+- Finance staff may upload approved Excel or CSV files for payment obligations or fee records.
+- The importer must detect the real workbook structure before parsing and must not trust filename extensions alone.
+- The system must preserve raw uploaded values and separate normalized values for matching and reconciliation.
+- Every source row must be read, validated, and shown in the preview unless the workbook cannot be parsed at all.
+- Imports are atomic. A batch is either fully ready for approval or blocked until the blocking issues are resolved.
+- No row may be silently skipped.
+- Reconciliation must compare source row counts, valid rows, warnings, duplicates, and monetary totals before submission.
+- Approved source imports may later be submitted by Finance for Finance approval.
+- Corrections to already posted financial records remain a separate executive-approval workflow.
+
 ### Finance Report Export
 
 - Finance reports may be exported as Excel or PDF when the user has the required export permission.
