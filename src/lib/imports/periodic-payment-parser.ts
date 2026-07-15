@@ -1,14 +1,17 @@
 import * as XLSX from "xlsx";
 
+import { readCsvWorkbook } from "@/lib/imports/csv-utils";
 import { detectWorkbookFormat } from "@/lib/imports/detect-workbook-format";
+import { periodicStudentPaymentImportProfileName as periodicPaymentImportProfileName } from "@/lib/imports/finance-import-profiles";
 import type {
   ImportHeaderMapping,
   ImportSourceFileKind,
   PeriodicPaymentImportParseResult,
   PeriodicPaymentImportRow,
+  PeriodicPaymentWarningCode,
 } from "@/types/imports";
 
-export const periodicPaymentImportProfileName = "Periodic Student Payment Import" as const;
+export { periodicPaymentImportProfileName };
 
 const expectedColumns = [
   "#",
@@ -252,12 +255,6 @@ function createRow(
 
     if (!sourceStatus) {
       issues.push({ code: "missing-status", message: "Missing status.", severity: "error" });
-    } else if (sourceStatus.toLowerCase() === "pending") {
-      issues.push({
-        code: "pending-status",
-        message: "Pending status is a source obligation, not a confirmed bank payment.",
-        severity: "warning",
-      });
     }
 
     if (rawValues.Phone.trim() === "9") {
@@ -333,6 +330,9 @@ function createRow(
 
   const warningMessages = issues.filter((item) => item.severity === "warning").map((item) => item.message);
   const errorMessages = issues.filter((item) => item.severity === "error").map((item) => item.message);
+  const warningCodes = issues
+    .filter((item) => item.severity === "warning")
+    .map((item) => item.code as PeriodicPaymentWarningCode);
 
   let validationResult: "Valid" | "Warning" | "Error" | "Duplicate" = "Valid";
   if (errorMessages.length) {
@@ -381,6 +381,7 @@ function createRow(
     rawColumns: rawValues,
     sheetName,
     sourceRowNumber,
+    warningCodes,
     validationMessages: notes,
     validationResult,
     duplicateInPrototypeDataset,
@@ -441,7 +442,7 @@ function parseRowsFromSheet(
 
 async function readWorkbook(file: File, detectedFormat: ImportSourceFileKind) {
   if (detectedFormat === "csv") {
-    return XLSX.read(await file.text(), { cellDates: false, type: "string" });
+    return readCsvWorkbook(file);
   }
 
   return XLSX.read(await file.arrayBuffer(), { cellDates: false, type: "array" });

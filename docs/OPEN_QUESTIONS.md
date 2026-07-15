@@ -23,8 +23,11 @@
 | Meaning of "by boss" on the Registrar dashboard | Could mean batch, but must not be assumed. |
 | Complete department, program, branch, section, and intake lists | Needed for permissions, filters, and imports. |
 | Exact executive cross-department access scope | Needed to define which executive roles can drill into both portals. |
-| Exact duplicate-matching key for periodic payment imports | Needed to confirm which imported rows count as duplicates versus new obligations. |
-| Whether source status "Pending" should always remain a warning | Needed to keep the prototype aligned with the college's final import rules. |
+| Whether `4825` maps to a specific branch code or remains a review-only legacy branch marker | Needed to finalize branch mapping without guessing. |
+| Whether the official Student Master / Fee Setup import should accept extra columns or reject them as unsupported | Needed to keep future uploads deterministic. |
+| Whether 4- or 5-part names should always remain in the proposed display-name split order used by the parser | Needed to keep the preview consistent with the source workbook. |
+| Exact legacy transaction-status labels beyond `Recieved` | Needed to map additional historical payment states consistently. |
+| Exact Bills format variants in historical received transaction CSVs | Needed to split period and academic year without guessing unusual legacy encodings. |
 
 ## Additional Notes
 
@@ -32,3 +35,5 @@
 - Do not hardcode assumed values into finance or registrar workflows.
 - Keep these questions visible to guide future implementation decisions.
 - Keep the Finance and Registrar portal boundary explicit until an official access matrix is confirmed.
+- The finance import profiles are separate: Legacy Finance Student Master / Fee Setup Import, Periodic Student Payment / Fee Obligation Import, Legacy All Payments / Received Transaction Import, and Legacy Daily Received Payments Import.
+- The current Student Master prototype persists browser-local posted data in IndexedDB only; production will still require a server database and server-side transaction processing.

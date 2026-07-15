@@ -1,6 +1,8 @@
+import type { FinanceImportProfileName } from "@/lib/imports/finance-import-profiles";
+
 export type ImportSourceFileKind = "xlsx" | "xls" | "csv" | "unknown";
 
-export type ImportProfileName = "Periodic Student Payment Import" | "Unknown Import Format";
+export type ImportProfileName = FinanceImportProfileName | "Unknown Import Format";
 
 export type ImportRowStatus = "Valid" | "Warning" | "Error" | "Duplicate";
 
@@ -18,6 +20,24 @@ export type ImportBatchStatus =
 export type ImportPreviewFilter = "All" | "Valid" | "Warnings" | "Errors" | "Duplicates";
 
 export type ImportValidationSeverity = "warning" | "error";
+
+export type PeriodicPaymentWarningCode =
+  | "phone-value"
+  | "missing-source-date"
+  | "student-id-normalized"
+  | "student-id-prefix"
+  | "legacy-grade-format"
+  | "extra-columns"
+  | "duplicate-source"
+  | "duplicate-prototype";
+
+export type PeriodicPaymentWarningSummaryItem = {
+  code: PeriodicPaymentWarningCode;
+  description: string;
+  label: string;
+  rowCount: number;
+  rowNumbers: number[];
+};
 
 export type ImportValidationIssue = {
   code: string;
@@ -75,6 +95,7 @@ export type PeriodicPaymentImportRow = ImportWorksheetRow & {
   normalized: PeriodicPaymentNormalizedValues;
   proposedDestinationFields: Array<{ label: string; value: string }>;
   raw: PeriodicPaymentRawValues;
+  warningCodes: PeriodicPaymentWarningCode[];
   validationMessages: string[];
   validationResult: ImportRowStatus;
 };
@@ -103,10 +124,12 @@ export type PeriodicPaymentImportParseResult = {
 export type ImportBatchResult = {
   batchId: string;
   fileInfo: ImportFileInfo;
-  reconciliationStatus: "Ready to Submit" | "Import Blocked";
+  reconciliationStatus: "Import Blocked" | "Review Required" | "Ready to Reconcile" | "Ready to Submit";
   rows: PeriodicPaymentImportRow[];
+  warningSummary: PeriodicPaymentWarningSummaryItem[];
   summary: ImportValidationSummary;
   warningsAcknowledged: boolean;
+  reconciliationConfirmed: boolean;
   blockingReasons: string[];
 };
 
@@ -137,4 +160,3 @@ export type ImportAuditEvent = {
   uploader: string;
   warningCount: number;
 };
-

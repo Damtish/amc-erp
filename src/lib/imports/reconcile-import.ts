@@ -8,6 +8,7 @@ import type {
 } from "@/types/imports";
 import {
   buildPrototypeDuplicateFingerprintSet,
+  buildPeriodicPaymentWarningSummary,
   getImportBlockingReasons,
   reconcilePeriodicPaymentRows,
 } from "@/lib/imports/periodic-payment-validator";
@@ -30,16 +31,29 @@ export function buildImportBatchResult({
   batchId,
   fileInfo,
   rows,
+  reconciliationConfirmed,
   warningsAcknowledged,
 }: {
   batchId: string;
   fileInfo: ImportFileInfo;
   rows: PeriodicPaymentImportRow[];
+  reconciliationConfirmed: boolean;
   warningsAcknowledged: boolean;
 }): ImportBatchResult {
   const summary = reconcilePeriodicPaymentRows(rows);
-  const blockingReasons = getImportBlockingReasons(summary, fileInfo.importProfile, warningsAcknowledged);
-  const reconciliationStatus = blockingReasons.length ? "Import Blocked" : "Ready to Submit";
+  const blockingReasons = getImportBlockingReasons(summary, fileInfo.importProfile);
+  const warningSummary = buildPeriodicPaymentWarningSummary(rows);
+  let reconciliationStatus: ImportBatchResult["reconciliationStatus"] = "Ready to Reconcile";
+
+  if (blockingReasons.length) {
+    reconciliationStatus = "Import Blocked";
+  } else if (summary.warningRows > 0 && !warningsAcknowledged) {
+    reconciliationStatus = "Review Required";
+  } else if (!reconciliationConfirmed) {
+    reconciliationStatus = "Ready to Reconcile";
+  } else {
+    reconciliationStatus = "Ready to Submit";
+  }
 
   return {
     batchId,
@@ -47,6 +61,8 @@ export function buildImportBatchResult({
     fileInfo,
     reconciliationStatus,
     rows,
+    reconciliationConfirmed,
+    warningSummary,
     summary,
     warningsAcknowledged,
   };

@@ -14,6 +14,8 @@ type FileUploadProps = {
   fileInfo: ImportFileInfo | null;
   isProcessing: boolean;
   maxFileSizeLabel: string;
+  statusLabel?: string;
+  statusTone?: "emerald" | "amber" | "rose" | "slate";
   onDownloadTemplate: () => void;
   onFileSelected: (file: File) => void;
   onRemoveFile: () => void;
@@ -78,6 +80,8 @@ export function FileUpload({
   fileInfo,
   isProcessing,
   maxFileSizeLabel,
+  statusLabel,
+  statusTone = "emerald",
   onDownloadTemplate,
   onFileSelected,
   onRemoveFile,
@@ -201,12 +205,16 @@ export function FileUpload({
                 </div>
                 <span
                   className={`inline-flex rounded-full border px-3 py-1 text-xs font-semibold ${
-                    fileInfo.importProfile === "Unknown Import Format"
+                    statusTone === "rose"
                       ? "border-rose-200 bg-rose-50 text-rose-800"
-                      : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : statusTone === "amber"
+                        ? "border-amber-200 bg-amber-50 text-amber-900"
+                        : statusTone === "slate"
+                          ? "border-slate-200 bg-slate-50 text-slate-700"
+                          : "border-emerald-200 bg-emerald-50 text-emerald-800"
                   }`}
                 >
-                  {fileInfo.importProfile === "Unknown Import Format" ? "Manual review required" : "Ready for review"}
+                  {statusLabel ?? (fileInfo.importProfile === "Unknown Import Format" ? "Manual review required" : "Ready for review")}
                 </span>
               </div>
 

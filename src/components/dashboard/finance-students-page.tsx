@@ -2,12 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import {
-  financeStudentDetails,
-  financeStudentRecords,
-} from "@/lib/demo-data";
 import { formatBirr, formatCount } from "@/lib/format";
 import { useFinanceShell } from "@/components/layout/finance-shell-context";
+import {
+  loadPrototypeFinanceStudentDetailsFromIndexedDb,
+  usePrototypeStudentMasterStore,
+} from "@/lib/imports/student-master-indexeddb";
 import {
   buildFinanceStudentExportRows,
   buildFinanceStudentsAuditEvent,
@@ -19,17 +19,12 @@ import {
 import { createFinanceStudentsExcelBlob } from "@/lib/exports/export-finance-students-excel";
 import { createFinanceStudentsPdfBlob } from "@/lib/exports/export-finance-students-pdf";
 import type {
-  FinanceStudentDetail,
-  FinanceStudentRecord,
   StudentFinancialClearance,
   StudentPaymentStatus,
 } from "@/types/finance-students";
+import type { PrototypeFinanceStudentDetail, PrototypeStudentMasterRecordStatus } from "@/types/student-master-posting";
 import type { SummaryCard } from "@/types/dashboard";
 
-const programOptions = ["All Programs", ...new Set(financeStudentRecords.map((item) => item.program))];
-const intakeOptions = ["All Intake/Sections", ...new Set(financeStudentRecords.map((item) => item.intakeSection))];
-const paymentStatusOptions = ["All Payment Statuses", ...new Set(financeStudentRecords.map((item) => item.paymentStatus))];
-const clearanceOptions = ["All Clearance Statuses", "Active", "Inactive", "Pending"];
 const studentStatusOptions = ["All Student Statuses", "Active", "Inactive", "Pending"];
 const studentActionItems = [
   "View Finance Profile",
@@ -72,6 +67,12 @@ const clearanceTone: Record<StudentFinancialClearance, string> = {
   Pending: "bg-amber-50 text-amber-800 border-amber-200",
 };
 
+const recordStatusTone: Record<PrototypeStudentMasterRecordStatus, string> = {
+  Seeded: "bg-slate-50 text-slate-800 border-slate-200",
+  Posted: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  Updated: "bg-amber-50 text-amber-800 border-amber-200",
+};
+
 const summaryTone: Record<SummaryCard["tone"], string> = {
   amber: "border-amber-200 bg-amber-50 text-amber-900",
   sky: "border-sky-200 bg-sky-50 text-sky-900",
@@ -80,7 +81,12 @@ const summaryTone: Record<SummaryCard["tone"], string> = {
   slate: "border-slate-200 bg-slate-50 text-slate-900",
 };
 
-function buildSummaryCards(records: FinanceStudentRecord[]): SummaryCard[] {
+function buildSummaryCards(
+  records: Array<{
+    financialClearance: StudentFinancialClearance;
+    paymentStatus: StudentPaymentStatus;
+  }>,
+): SummaryCard[] {
   return [
     {
       key: "total-students",
@@ -131,17 +137,23 @@ function matchesFilter(value: string, filter: string) {
 
 export function FinanceStudentsPage() {
   const { academicYear, branch } = useFinanceShell();
+  const { store: prototypeStudentMasterRuntime } = usePrototypeStudentMasterStore();
+  const [prototypeStudents, setPrototypeStudents] = useState<PrototypeFinanceStudentDetail[]>([]);
+  const [studentsLoading, setStudentsLoading] = useState(true);
+  const [studentsError, setStudentsError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [program, setProgram] = useState<string>(programOptions[0]);
-  const [intakeSection, setIntakeSection] = useState<string>(intakeOptions[0]);
+  const [program, setProgram] = useState<string>("All Programs");
+  const [intakeSection, setIntakeSection] = useState<string>("All Intake/Sections");
   const [studentStatus, setStudentStatus] = useState<string>(studentStatusOptions[0]);
-  const [paymentStatus, setPaymentStatus] = useState<string>(paymentStatusOptions[0]);
-  const [financialClearance, setFinancialClearance] = useState<string>(clearanceOptions[0]);
+  const [paymentStatus, setPaymentStatus] = useState<string>("All Payment Statuses");
+  const [financialClearance, setFinancialClearance] = useState<string>("All Clearance Statuses");
+  const [currentPage, setCurrentPage] = useState(1);
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
   const [openActionsStudentId, setOpenActionsStudentId] = useState<string | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const pageSize = 25;
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -182,25 +194,78 @@ export function FinanceStudentsPage() {
     return () => window.clearTimeout(timer);
   }, [exportMessage]);
 
-  const selectedStudent = useMemo<FinanceStudentDetail | undefined>(
-    () => financeStudentDetails.find((item) => item.id === selectedStudentId),
-    [selectedStudentId],
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadStudents() {
+      setStudentsLoading(true);
+
+      try {
+        const records = await loadPrototypeFinanceStudentDetailsFromIndexedDb();
+        if (cancelled) {
+          return;
+        }
+
+        setPrototypeStudents(records);
+        setStudentsError(null);
+      } catch (error) {
+        console.warn("Unable to load the Finance Students prototype dataset from IndexedDB.", error);
+        if (cancelled) {
+          return;
+        }
+
+        setPrototypeStudents([]);
+        setStudentsError("Finance Students could not be loaded right now.");
+      } finally {
+        if (!cancelled) {
+          setStudentsLoading(false);
+        }
+      }
+    }
+
+    void loadStudents();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [prototypeStudentMasterRuntime.lastUpdatedVersion]);
+
+  const programOptions = useMemo(
+    () => ["All Programs", ...new Set(prototypeStudents.map((item) => item.program))],
+    [prototypeStudents],
+  );
+  const intakeOptions = useMemo(
+    () => ["All Intake/Sections", ...new Set(prototypeStudents.map((item) => item.intakeSection))],
+    [prototypeStudents],
+  );
+  const paymentStatusOptions = useMemo(
+    () => ["All Payment Statuses", ...new Set(prototypeStudents.map((item) => item.paymentStatus))],
+    [prototypeStudents],
+  );
+  const clearanceOptions = useMemo(
+    () => ["All Clearance Statuses", ...new Set(prototypeStudents.map((item) => item.financialClearance))],
+    [prototypeStudents],
+  );
+
+  const selectedStudent = useMemo<PrototypeFinanceStudentDetail | undefined>(
+    () => prototypeStudents.find((item) => item.id === selectedStudentId),
+    [prototypeStudents, selectedStudentId],
   );
 
   const scopedStudents = useMemo(() => {
-    return financeStudentRecords.filter((student) => {
+    return prototypeStudents.filter((student) => {
       const matchesAcademicYear = student.academicYear === academicYear;
       const matchesBranch = branch === "All Branches" || student.branch === branch;
 
       return matchesAcademicYear && matchesBranch;
     });
-  }, [academicYear, branch]);
+  }, [academicYear, branch, prototypeStudents]);
 
   const filteredStudents = useMemo(() => {
     const searchQuery = search.toLowerCase().trim();
 
     return scopedStudents.filter((student) => {
-      const searchValue = `${student.id} ${student.firstName} ${student.middleName} ${student.lastName}`
+      const searchValue = `${student.id} ${student.canonicalStudentId} ${student.fullName} ${student.phone} ${student.program} ${student.intakeSection} ${student.branch} ${student.legacyFeeCategory} ${student.studentMasterImportBatch} ${student.recordStatus}`
         .toLowerCase()
         .trim();
       const matchesSearch = !searchQuery || searchValue.includes(searchQuery);
@@ -226,6 +291,14 @@ export function FinanceStudentsPage() {
   }, [financialClearance, intakeSection, paymentStatus, program, scopedStudents, search, studentStatus]);
 
   const summaryCards = useMemo(() => buildSummaryCards(filteredStudents), [filteredStudents]);
+  const totalPages = Math.max(1, Math.ceil(filteredStudents.length / pageSize));
+  const effectiveCurrentPage = Math.min(currentPage, totalPages);
+  const pageStartRecord = filteredStudents.length ? (effectiveCurrentPage - 1) * pageSize + 1 : 0;
+  const pageEndRecord = Math.min(effectiveCurrentPage * pageSize, filteredStudents.length);
+  const pagedStudents = useMemo(() => {
+    const startIndex = (effectiveCurrentPage - 1) * pageSize;
+    return filteredStudents.slice(startIndex, startIndex + pageSize);
+  }, [effectiveCurrentPage, filteredStudents]);
 
   const exportFilters = useMemo(
     () =>
@@ -244,11 +317,12 @@ export function FinanceStudentsPage() {
 
   function handleClearFilters() {
     setSearch("");
-    setProgram(programOptions[0]);
-    setIntakeSection(intakeOptions[0]);
+    setProgram("All Programs");
+    setIntakeSection("All Intake/Sections");
     setStudentStatus(studentStatusOptions[0]);
-    setPaymentStatus(paymentStatusOptions[0]);
-    setFinancialClearance(clearanceOptions[0]);
+    setPaymentStatus("All Payment Statuses");
+    setFinancialClearance("All Clearance Statuses");
+    setCurrentPage(1);
   }
 
   function handleExport(exportType: (typeof exportOptions)[number]) {
@@ -324,7 +398,10 @@ export function FinanceStudentsPage() {
             </span>
             <input
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setCurrentPage(1);
+              }}
               placeholder="Search records"
               className="mt-2 block w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus-visible:border-amber-300 focus-visible:ring-2 focus-visible:ring-amber-300/50"
             />
@@ -336,7 +413,10 @@ export function FinanceStudentsPage() {
             </span>
             <select
               value={program}
-              onChange={(event) => setProgram(event.target.value)}
+              onChange={(event) => {
+                setProgram(event.target.value);
+                setCurrentPage(1);
+              }}
               className="mt-2 block w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none transition focus-visible:border-amber-300 focus-visible:ring-2 focus-visible:ring-amber-300/50"
             >
               {programOptions.map((item) => (
@@ -353,7 +433,10 @@ export function FinanceStudentsPage() {
             </span>
             <select
               value={intakeSection}
-              onChange={(event) => setIntakeSection(event.target.value)}
+              onChange={(event) => {
+                setIntakeSection(event.target.value);
+                setCurrentPage(1);
+              }}
               className="mt-2 block w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none transition focus-visible:border-amber-300 focus-visible:ring-2 focus-visible:ring-amber-300/50"
             >
               {intakeOptions.map((item) => (
@@ -370,7 +453,10 @@ export function FinanceStudentsPage() {
             </span>
             <select
               value={paymentStatus}
-              onChange={(event) => setPaymentStatus(event.target.value)}
+              onChange={(event) => {
+                setPaymentStatus(event.target.value);
+                setCurrentPage(1);
+              }}
               className="mt-2 block w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none transition focus-visible:border-amber-300 focus-visible:ring-2 focus-visible:ring-amber-300/50"
             >
               {paymentStatusOptions.map((item) => (
@@ -387,7 +473,10 @@ export function FinanceStudentsPage() {
             </span>
             <select
               value={financialClearance}
-              onChange={(event) => setFinancialClearance(event.target.value)}
+              onChange={(event) => {
+                setFinancialClearance(event.target.value);
+                setCurrentPage(1);
+              }}
               className="mt-2 block w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none transition focus-visible:border-amber-300 focus-visible:ring-2 focus-visible:ring-amber-300/50"
             >
               {clearanceOptions.map((item) => (
@@ -404,7 +493,10 @@ export function FinanceStudentsPage() {
             </span>
             <select
               value={studentStatus}
-              onChange={(event) => setStudentStatus(event.target.value)}
+              onChange={(event) => {
+                setStudentStatus(event.target.value);
+                setCurrentPage(1);
+              }}
               className="mt-2 block w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 outline-none transition focus-visible:border-amber-300 focus-visible:ring-2 focus-visible:ring-amber-300/50"
             >
               {studentStatusOptions.map((item) => (
@@ -531,18 +623,56 @@ export function FinanceStudentsPage() {
           </p>
         ) : null}
 
+        {studentsLoading ? (
+          <p className="mt-4 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm font-medium text-sky-900" role="status">
+            Loading Finance Students from IndexedDB...
+          </p>
+        ) : studentsError ? (
+          <p className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-900" role="alert">
+            {studentsError}
+          </p>
+        ) : null}
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+          <p className="text-slate-600">
+            Showing {filteredStudents.length ? formatCount(pageStartRecord) : 0}-{formatCount(pageEndRecord)} of {formatCount(filteredStudents.length)} students
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCurrentPage((current) => Math.max(1, current - 1))}
+              disabled={effectiveCurrentPage === 1 || studentsLoading}
+              className="inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+            >
+              Previous
+            </button>
+            <span className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
+              Page {effectiveCurrentPage} of {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => setCurrentPage((current) => Math.min(totalPages, current + 1))}
+              disabled={effectiveCurrentPage === totalPages || studentsLoading}
+              className="inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+
         <div className="mt-5 hidden overflow-x-auto rounded-2xl border border-slate-200 md:block">
-          <table className="min-w-[1360px] divide-y divide-slate-200">
+          <table className="min-w-[1680px] divide-y divide-slate-200">
             <thead className="bg-slate-50">
               <tr className="text-left text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
-                <th className="px-4 py-3">Student ID</th>
-                <th className="px-4 py-3">First Name</th>
-                <th className="px-4 py-3">Middle Name</th>
-                <th className="px-4 py-3">Last Name</th>
+                <th className="px-4 py-3">Canonical Student ID</th>
+                <th className="px-4 py-3">Full Name</th>
+                <th className="px-4 py-3">Phone</th>
                 <th className="px-4 py-3">Program</th>
                 <th className="px-4 py-3">Intake/Section</th>
                 <th className="px-4 py-3">Branch</th>
-                <th className="px-4 py-3">Fee Category</th>
+                <th className="px-4 py-3">Legacy Fee Category</th>
+                <th className="px-4 py-3">Student Master Batch</th>
+                <th className="px-4 py-3">Record Status</th>
                 <th className="px-4 py-3">Amount Due</th>
                 <th className="px-4 py-3">Amount Paid</th>
                 <th className="px-4 py-3">Balance</th>
@@ -552,16 +682,33 @@ export function FinanceStudentsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white">
-              {filteredStudents.map((student) => (
+              {pagedStudents.map((student) => (
                 <tr key={student.id} className="text-sm text-slate-700">
-                  <td className="px-4 py-4 font-semibold text-slate-900">{student.id}</td>
-                  <td className="px-4 py-4">{student.firstName}</td>
-                  <td className="px-4 py-4">{student.middleName}</td>
-                  <td className="px-4 py-4">{student.lastName}</td>
+                  <td className="px-4 py-4 font-semibold text-slate-900">{student.canonicalStudentId}</td>
+                  <td className="px-4 py-4">{student.fullName}</td>
+                  <td className="px-4 py-4">{student.phone || "-"}</td>
                   <td className="px-4 py-4">{student.program}</td>
                   <td className="px-4 py-4">{student.intakeSection}</td>
                   <td className="px-4 py-4">{student.branch}</td>
-                  <td className="px-4 py-4">{student.feeCategory}</td>
+                  <td className="px-4 py-4">{student.legacyFeeCategory}</td>
+                  <td className="px-4 py-4">
+                    <div className="space-y-1">
+                      <span className="block font-medium text-slate-900">{student.studentMasterImportBatch}</span>
+                      {student.sourceFilename ? (
+                        <span className="block text-xs text-slate-500">
+                          {student.sourceFilename}
+                          {student.sourceRow ? ` · Row ${student.sourceRow}` : ""}
+                        </span>
+                      ) : null}
+                    </div>
+                  </td>
+                  <td className="px-4 py-4">
+                    <span
+                      className={`inline-flex rounded-full border px-3 py-1 text-xs font-semibold ${recordStatusTone[student.recordStatus]}`}
+                    >
+                      {student.recordStatus}
+                    </span>
+                  </td>
                   <td className="px-4 py-4 font-semibold text-slate-900">{formatBirr(student.amountDue)}</td>
                   <td className="px-4 py-4 font-semibold text-slate-900">{formatBirr(student.amountPaid)}</td>
                   <td className="px-4 py-4 font-semibold text-slate-900">{formatBirr(student.balance)}</td>
@@ -621,14 +768,13 @@ export function FinanceStudentsPage() {
         </div>
 
         <div className="mt-5 grid gap-4 md:hidden">
-          {filteredStudents.map((student) => (
+          {pagedStudents.map((student) => (
             <article key={student.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <p className="text-sm font-semibold text-slate-950">{student.id}</p>
-                  <p className="text-xs text-slate-500">
-                    {student.firstName} {student.middleName} {student.lastName}
-                  </p>
+                  <p className="text-sm font-semibold text-slate-950">{student.canonicalStudentId}</p>
+                  <p className="text-xs text-slate-500">{student.fullName}</p>
+                  <p className="mt-1 text-xs text-slate-500">{student.phone || "No phone recorded"}</p>
                 </div>
                 <span
                   className={`inline-flex rounded-full border px-3 py-1 text-xs font-semibold ${clearanceTone[student.financialClearance]}`}
@@ -651,8 +797,22 @@ export function FinanceStudentsPage() {
                   <dd className="mt-1 font-medium text-slate-900">{student.branch}</dd>
                 </div>
                 <div>
-                  <dt className="text-xs uppercase tracking-[0.2em] text-slate-500">Fee Category</dt>
-                  <dd className="mt-1 font-medium text-slate-900">{student.feeCategory}</dd>
+                  <dt className="text-xs uppercase tracking-[0.2em] text-slate-500">Legacy Fee Category</dt>
+                  <dd className="mt-1 font-medium text-slate-900">{student.legacyFeeCategory}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs uppercase tracking-[0.2em] text-slate-500">Student Master Batch</dt>
+                  <dd className="mt-1 font-medium text-slate-900">{student.studentMasterImportBatch}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs uppercase tracking-[0.2em] text-slate-500">Record Status</dt>
+                  <dd className="mt-1">
+                    <span
+                      className={`inline-flex rounded-full border px-3 py-1 text-xs font-semibold ${recordStatusTone[student.recordStatus]}`}
+                    >
+                      {student.recordStatus}
+                    </span>
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-xs uppercase tracking-[0.2em] text-slate-500">Amount Due</dt>
@@ -730,10 +890,18 @@ export function FinanceStudentsPage() {
                 <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">
                   Finance profile
                 </p>
-                <h3 className="mt-2 text-2xl font-semibold text-slate-950">
-                  {selectedStudent.firstName} {selectedStudent.middleName} {selectedStudent.lastName}
-                </h3>
-                <p className="mt-1 text-sm text-slate-500">{selectedStudent.id}</p>
+                <h3 className="mt-2 text-2xl font-semibold text-slate-950">{selectedStudent.fullName}</h3>
+                <p className="mt-1 text-sm text-slate-500">{selectedStudent.canonicalStudentId}</p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <span
+                    className={`inline-flex rounded-full border px-3 py-1 text-xs font-semibold ${recordStatusTone[selectedStudent.recordStatus]}`}
+                  >
+                    {selectedStudent.recordStatus}
+                  </span>
+                  <span className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700">
+                    {selectedStudent.studentMasterImportBatch}
+                  </span>
+                </div>
               </div>
               <button
                 type="button"
@@ -751,6 +919,14 @@ export function FinanceStudentsPage() {
                 </p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Canonical Student ID</p>
+                <p className="mt-1 font-semibold text-slate-950">{selectedStudent.canonicalStudentId}</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Phone</p>
+                <p className="mt-1 font-semibold text-slate-950">{selectedStudent.phone || "-"}</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Program</p>
                 <p className="mt-1 font-semibold text-slate-950">{selectedStudent.program}</p>
               </div>
@@ -763,8 +939,22 @@ export function FinanceStudentsPage() {
                 <p className="mt-1 font-semibold text-slate-950">{selectedStudent.branch}</p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Fee category</p>
-                <p className="mt-1 font-semibold text-slate-950">{selectedStudent.feeCategory}</p>
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Legacy Fee Category</p>
+                <p className="mt-1 font-semibold text-slate-950">{selectedStudent.legacyFeeCategory}</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Student Master batch</p>
+                <p className="mt-1 font-semibold text-slate-950">{selectedStudent.studentMasterImportBatch}</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Record status</p>
+                <p className="mt-1">
+                  <span
+                    className={`inline-flex rounded-full border px-3 py-1 text-xs font-semibold ${recordStatusTone[selectedStudent.recordStatus]}`}
+                  >
+                    {selectedStudent.recordStatus}
+                  </span>
+                </p>
               </div>
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-xs uppercase tracking-[0.2em] text-slate-500">
@@ -816,7 +1006,8 @@ export function FinanceStudentsPage() {
                 </div>
 
                 <div className="mt-4 overflow-x-auto rounded-2xl border border-slate-200">
-                  <table className="min-w-[980px] divide-y divide-slate-200">
+                  {selectedStudent.ledger.length ? (
+                    <table className="min-w-[980px] divide-y divide-slate-200">
                     <thead className="bg-slate-50">
                       <tr className="text-left text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
                         <th className="px-4 py-3">Academic Year</th>
@@ -851,9 +1042,14 @@ export function FinanceStudentsPage() {
                           <td className="px-4 py-4">{entry.status}</td>
                           <td className="px-4 py-4">{entry.paidDate}</td>
                         </tr>
-                      ))}
+                        ))}
                     </tbody>
-                  </table>
+                    </table>
+                  ) : (
+                    <div className="bg-white px-4 py-6 text-sm text-slate-600">
+                      No monthly ledger entries are available yet for this prototype record.
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

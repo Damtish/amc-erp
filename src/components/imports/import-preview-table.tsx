@@ -7,12 +7,16 @@ import type {
   ImportPreviewFilter,
   ImportRowStatus,
   PeriodicPaymentImportRow,
+  PeriodicPaymentWarningCode,
 } from "@/types/imports";
 
 type ImportPreviewTableProps = {
   filter: ImportPreviewFilter;
   onFilterChange: (filter: ImportPreviewFilter) => void;
   onSelectRow: (row: PeriodicPaymentImportRow) => void;
+  warningCategory?: PeriodicPaymentWarningCode | null;
+  warningLabel?: string | null;
+  onClearWarningCategory?: () => void;
   rows: PeriodicPaymentImportRow[];
 };
 
@@ -47,6 +51,14 @@ function matchesFilter(status: ImportRowStatus, filter: ImportPreviewFilter) {
   }
 
   return false;
+}
+
+function matchesWarningCategory(row: PeriodicPaymentImportRow, warningCategory?: PeriodicPaymentWarningCode | null) {
+  if (!warningCategory) {
+    return true;
+  }
+
+  return row.warningCodes.includes(warningCategory);
 }
 
 function FilterChip({
@@ -87,6 +99,9 @@ export function ImportPreviewTable({
   filter,
   onFilterChange,
   onSelectRow,
+  warningCategory,
+  warningLabel,
+  onClearWarningCategory,
   rows,
 }: ImportPreviewTableProps) {
   const counts = useMemo(
@@ -101,8 +116,8 @@ export function ImportPreviewTable({
   );
 
   const visibleRows = useMemo(
-    () => rows.filter((row) => matchesFilter(row.validationResult, filter)),
-    [filter, rows],
+    () => rows.filter((row) => matchesFilter(row.validationResult, filter) && matchesWarningCategory(row, warningCategory)),
+    [filter, rows, warningCategory],
   );
 
   return (
@@ -132,6 +147,21 @@ export function ImportPreviewTable({
           />
         ))}
       </div>
+
+      {warningCategory && warningLabel ? (
+        <div className="flex flex-col gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 sm:flex-row sm:items-center sm:justify-between">
+          <p className="font-medium">Focused warning: {warningLabel}</p>
+          {onClearWarningCategory ? (
+            <button
+              type="button"
+              onClick={onClearWarningCategory}
+              className="inline-flex items-center justify-center rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+            >
+              Show all warnings
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
         {visibleRows.length ? (

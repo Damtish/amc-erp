@@ -106,6 +106,21 @@ This project will become a complete ERP and school management system for Africa 
 
 ### Finance Import Workflow
 
+- Finance import profiles are separate and purpose-specific:
+  - Legacy Finance Student Master / Fee Setup Import
+  - Periodic Student Payment / Fee Obligation Import
+  - Legacy All Payments / Received Transaction Import
+  - Legacy Daily Received Payments Import
+- Historical migration must happen in this order:
+  1. Student Master Import
+  2. Historical Fee Obligation Import
+  3. Historical Received Transaction Import
+  4. Reconciliation
+  5. Batch approval
+  6. Atomic posting
+- CSV is a primary supported import type for historical migration and ongoing Finance imports.
+- The importer should detect delimiter and encoding where reasonably possible, preserve the source file unchanged, preserve raw values, and maintain source and processed row counts.
+- Historical migration batches must never partially post, silently skip rows, or report success when the counts do not reconcile.
 - Finance staff may upload approved Excel or CSV files for payment obligations or fee records.
 - The importer must detect the real workbook structure before parsing and must not trust filename extensions alone.
 - The system must preserve raw uploaded values and separate normalized values for matching and reconciliation.
@@ -115,6 +130,45 @@ This project will become a complete ERP and school management system for Africa 
 - Reconciliation must compare source row counts, valid rows, warnings, duplicates, and monetary totals before submission.
 - Approved source imports may later be submitted by Finance for Finance approval.
 - Corrections to already posted financial records remain a separate executive-approval workflow.
+
+### Finance Import Architecture
+
+- The Legacy Finance Student Master / Fee Setup Import defines who each student is.
+- The Periodic Student Payment / Fee Obligation Import defines what students owe.
+- The Legacy All Payments / Received Transaction Import defines what payments were received.
+- The Legacy Daily Received Payments Import defines historical everyday received transactions from XLSX, XLS, and CSV exports.
+- Historical migration and ongoing imports use the same validation, reconciliation, duplicate-prevention, audit, and approval controls.
+- Historical batches must support batch types such as Student Master Migration, Historical Fee Obligation Migration, Historical Received Transaction Migration, Ongoing Student Update, Ongoing Fee Obligation Import, and Ongoing Received Transaction Import.
+- Historical batch statuses must support Draft, Reading File, Validating, Review Required, Reconciliation Required, Ready to Submit, Awaiting Approval, Approved, Posting, Posted, Rejected, and Rolled Back.
+- Every batch must surface filename, file type, import profile, source rows, processed rows, new records, existing records, duplicate rows, unmatched students, warnings, errors, source total, importable total, difference, submitted by, approved by, and timestamps.
+- Historical everyday received-payment imports must preserve raw fields for name, phone, payment status, student ID, Bills, grade, reference, merchant reference, total amount, registeredOn, and paidOn.
+- The daily received-payments profile must match on normalized Student ID, preserve raw and normalized values separately, and classify each row as New Transaction, Already Imported, Potential Duplicate, Unmatched Student, Reference Conflict, or Error.
+- Legacy received transactions must match Student Master by normalized Student ID and must never create a student automatically.
+- Periodic payment imports must match an existing Student Master record by normalized Student ID.
+- Received transaction imports must match an existing Student Master record by normalized Student ID.
+- Payment imports must not automatically create new students.
+- Unknown Student IDs must go to an unmatched-student reconciliation queue.
+- Repeated payments for one student are not duplicate students.
+- Transaction duplicates must later be identified using transaction reference and merchant reference, not Student ID alone.
+- Finance may use the Student Master only for identity, billing, payment matching, and financial-clearance purposes.
+- Finance must not display grades, GPA, transcripts, course results, or Registrar academic records in the Student Master workflow.
+- The official Student Master / Fee Setup workbook uses the headers `Name`, `Phone`, `Student Id`, `Grade`, `Branch`, and `Student Category`.
+- The official workbook facts currently observed from the source file are:
+  - Source rows: 3,182
+  - Processed rows: 3,182
+  - Blank Student IDs: 0
+  - Blank names: 0
+  - Unique raw Student IDs: 3,182
+  - Unique normalized Student IDs: 3,179
+  - Duplicate normalized-ID groups: 3
+  - Silently skipped rows: 0
+
+### Student Master Prototype Persistence
+
+- The current Student Master prototype uses browser-local IndexedDB for posted student records, enrollments, batch metadata, source-row audit records, and conflict resolutions.
+- IndexedDB is prototype persistence only and exists so the browser can retain posted data across refreshes during local testing.
+- Production will require a server database with server-side transaction processing and audit persistence.
+- LocalStorage may only be used for small settings, version flags, and other lightweight UI preferences.
 
 ### Finance Report Export
 

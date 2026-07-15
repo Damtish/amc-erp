@@ -12,16 +12,19 @@ function buildInfoRows(result: ImportBatchResult) {
     ["Checksum", result.fileInfo.checksum],
     ["Upload Time", result.fileInfo.uploadTimestamp],
     ["Worksheet Names", result.fileInfo.worksheetNames.join(", ") || "-"],
+    ["Warnings Acknowledged", result.warningsAcknowledged ? "Yes" : "No"],
+    ["Reconciliation Confirmed", result.reconciliationConfirmed ? "Yes" : "No"],
+    ["Import Status", result.reconciliationStatus],
     ["Source Rows", String(result.summary.sourceRows)],
     ["Processed Rows", String(result.summary.processedRows)],
-    ["Valid Rows", String(result.summary.validRows)],
+    ["Importable Rows", String(result.summary.importableRows)],
+    ["Clean Rows", String(result.summary.validRows)],
     ["Warning Rows", String(result.summary.warningRows)],
     ["Error Rows", String(result.summary.errorRows)],
     ["Duplicate Rows", String(result.summary.duplicateRows)],
     ["Source Total", String(result.summary.sourceTotal)],
     ["Import Total", String(result.summary.importableTotal)],
     ["Difference", String(result.summary.difference)],
-    ["Reconciliation Status", result.reconciliationStatus],
   ];
 }
 
@@ -39,6 +42,15 @@ function buildResultRows(rows: PeriodicPaymentImportRow[]) {
     row.normalized.date || row.raw.date,
     row.validationResult,
     row.validationMessages.join(" | "),
+  ]);
+}
+
+function buildWarningSummaryRows(result: ImportBatchResult) {
+  return result.warningSummary.map((item) => [
+    item.label,
+    String(item.rowCount),
+    item.rowNumbers.join(", ") || "-",
+    item.description,
   ]);
 }
 
@@ -62,6 +74,10 @@ export function createImportReconciliationReportBlob(result: ImportBatchResult) 
     ],
     ...buildResultRows(result.rows),
   ]);
+  const warningSheet = XLSX.utils.aoa_to_sheet([
+    ["Warning", "Affected Rows", "Affected Row Numbers", "Description"],
+    ...buildWarningSummaryRows(result),
+  ]);
 
   infoSheet["!cols"] = [{ wch: 24 }, { wch: 52 }];
   resultSheet["!cols"] = [
@@ -78,8 +94,10 @@ export function createImportReconciliationReportBlob(result: ImportBatchResult) 
     { wch: 16 },
     { wch: 46 },
   ];
+  warningSheet["!cols"] = [{ wch: 34 }, { wch: 14 }, { wch: 22 }, { wch: 52 }];
 
-  XLSX.utils.book_append_sheet(workbook, infoSheet, "Batch Info");
+  XLSX.utils.book_append_sheet(workbook, infoSheet, "Report Info");
+  XLSX.utils.book_append_sheet(workbook, warningSheet, "Warning Summary");
   XLSX.utils.book_append_sheet(workbook, resultSheet, "Import Results");
 
   const binary = XLSX.write(workbook, {
