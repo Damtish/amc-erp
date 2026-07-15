@@ -6,6 +6,8 @@ export type LegacyDailyReceivedPaymentsImportStatus =
   | "Potential Duplicate"
   | "Reference Conflict"
   | "Unmatched Student"
+  | "Review Required"
+  | "Zero Amount – Review Required"
   | "Error";
 
 export type LegacyDailyReceivedPaymentsImportValidationResult = "Valid" | "Warning" | "Error";
@@ -16,6 +18,7 @@ export type LegacyDailyReceivedPaymentsImportWarningCode =
   | "phone-empty"
   | "phone-999"
   | "missing-references"
+  | "zero-amount-review"
   | "legacy-month-spelling"
   | "recieved-status"
   | "student-id-normalized"
@@ -60,7 +63,7 @@ export type LegacyDailyReceivedPaymentsImportRow = {
   normalized: LegacyDailyReceivedPaymentsImportNormalizedValues;
   sourceRowNumber: number;
   studentMatched: boolean;
-  studentMatchResult: "Matched Student" | "Unmatched Student" | "Student Identity Conflict";
+  studentMatchResult: "Matched Student" | "Unmatched Student" | "Ambiguous Student Match" | "Student Identity Conflict";
   validationResult: LegacyDailyReceivedPaymentsImportValidationResult;
   warningCodes: LegacyDailyReceivedPaymentsImportWarningCode[];
 };
@@ -81,10 +84,12 @@ export type LegacyDailyReceivedPaymentsImportSummary = {
   processedRows: number;
   rawRegisteredOnMissingRows: number;
   referenceConflictRows: number;
+  reviewRequiredRows: number;
   reviewRequiredTotal: number;
   sourceRows: number;
   sourceTotal: number;
   totalAmount: number;
+  zeroAmountRows: number;
   paymentDateRangeStart: string;
   paymentDateRangeEnd: string;
   paymentPeriodCounts: Array<{ count: number; period: string; academicYear: string }>;
@@ -111,3 +116,189 @@ export type LegacyDailyRangeReceivedTransactionNormalizedValues = LegacyDailyRec
 export type LegacyDailyRangeReceivedTransactionRow = LegacyDailyReceivedPaymentsImportRow;
 export type LegacyDailyRangeReceivedTransactionSummary = LegacyDailyReceivedPaymentsImportSummary;
 export type LegacyDailyRangeReceivedTransactionParseResult = LegacyDailyReceivedPaymentsImportParseResult;
+
+export type LegacyDailyReceivedPaymentsImportMode =
+  | "Historical Received-Payment Migration"
+  | "Daily Received-Payment Import";
+
+export type LegacyDailyReceivedPaymentsImportStudentSourceKind =
+  | "Committed Student Master"
+  | "Prototype Demo Data"
+  | "Unvalidated Reference";
+
+export type LegacyDailyReceivedPaymentsImportSignature = {
+  academicYear: string;
+  amountText: string;
+  billsPeriod: string;
+  historicalGrade: string;
+  merchantReference: string;
+  paidOn: string;
+  paymentStatus: string;
+  reference: string;
+  studentId: string;
+};
+
+export type LegacyDailyReceivedPaymentsImportKnownStudent = {
+  fullName: string;
+  sourceKind: LegacyDailyReceivedPaymentsImportStudentSourceKind;
+  studentId: string;
+};
+
+export type LegacyDailyReceivedPaymentsImportHistorySnapshot = {
+  batchKeys: string[];
+  fingerprintKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
+  merchantReferenceKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
+  transactionReferenceKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
+};
+
+export type LegacyDailyReceivedPaymentPostingStatus =
+  | "Draft"
+  | "Reading File"
+  | "Validating"
+  | "Review Required"
+  | "Reconciliation Required"
+  | "Ready to Submit"
+  | "Awaiting Approval"
+  | "Approved"
+  | "Posting"
+  | "Posted"
+  | "Rejected"
+  | "Rolled Back";
+
+export type LegacyDailyReceivedPaymentRecord = {
+  academicYear: string;
+  amount: number;
+  amountText: string;
+  batchId: string;
+  classification: LegacyDailyReceivedPaymentsImportStatus;
+  fileChecksum: string;
+  historicalGrade: string;
+  importBatchId: string;
+  importMode: LegacyDailyReceivedPaymentsImportMode;
+  merchantReference: string;
+  normalizedPaymentStatus: string;
+  normalizedStudentId: string;
+  paidOn: string;
+  paymentId?: number;
+  paymentPeriod: string;
+  raw: LegacyDailyReceivedPaymentsImportRawValues;
+  normalized: LegacyDailyReceivedPaymentsImportNormalizedValues;
+  postingStatus: LegacyDailyReceivedPaymentPostingStatus;
+  rawBills: string;
+  rawPaymentStatus: string;
+  rawStudentId: string;
+  sourceFilename: string;
+  sourceRow: number;
+  sourceRowKey?: string;
+  studentMatchResult: LegacyDailyReceivedPaymentsImportRow["studentMatchResult"];
+  validationResult: LegacyDailyReceivedPaymentsImportRow["validationResult"];
+  warningCodes: LegacyDailyReceivedPaymentsImportWarningCode[];
+  notes: string[];
+  transactionReference: string;
+};
+
+export type LegacyDailyReceivedPaymentAllocationRecord = {
+  academicYear: string;
+  allocationId: string;
+  amount: number;
+  batchId: string;
+  fileChecksum: string;
+  importBatchId: string;
+  normalizedStudentId: string;
+  paidOn: string;
+  paymentId: number;
+  paymentPeriod: string;
+  postingStatus: LegacyDailyReceivedPaymentPostingStatus;
+  sourceRow: number;
+};
+
+export type LegacyDailyReceivedPaymentIssueRecord = {
+  batchId: string;
+  issueId: string;
+  issueType: string;
+  message: string;
+  normalizedStudentId: string;
+  resolutionStatus: "Open" | "Acknowledged" | "Resolved";
+  sourceRow: number;
+  severity: "warning" | "error";
+};
+
+export type LegacyDailyReceivedPaymentBatchRecord = {
+  academicYear: string;
+  alreadyImportedRows: number;
+  alreadyImportedTotal: number;
+  batchId: string;
+  approvalAuthority: "President" | "Vice President" | "CEO";
+  collectedAt?: string;
+  difference: number;
+  errorRows: number;
+  fileChecksum: string;
+  fileName: string;
+  generatedBy: string;
+  importMode: LegacyDailyReceivedPaymentsImportMode;
+  importableRows: number;
+  importableTotal: number;
+  importedAt: string;
+  matchedStudentRows: number;
+  newRows: number;
+  newTotal: number;
+  paymentCount: number;
+  paymentDateRangeEnd: string;
+  paymentDateRangeStart: string;
+  postingStatus: LegacyDailyReceivedPaymentPostingStatus;
+  processedRows: number;
+  referenceConflictRows: number;
+  reviewRequiredRows: number;
+  reviewRequiredTotal: number;
+  sourceRows: number;
+  sourceTotal: number;
+  totalAmount: number;
+  uniqueMerchantReferences: number;
+  uniqueStudentIds: number;
+  uniqueTransactionReferences: number;
+  unmatchedStudentRows: number;
+  warningRows: number;
+  zeroAmountRows: number;
+};
+
+export type LegacyDailyReceivedPaymentBatchOutcome = {
+  batchId: string;
+  createdCount: number;
+  existingCount: number;
+  fileName: string;
+  importedAt: string;
+  paymentCount: number;
+  recordCount: number;
+  sourceRowCount: number;
+};
+
+export type LegacyDailyReceivedPaymentsExecutiveTrendPoint = {
+  amount: number;
+  date: string;
+  postedTransactionCount: number;
+  uniqueStudentCount: number;
+};
+
+export type LegacyDailyReceivedPaymentsExecutiveBreakdownPoint = {
+  amount: number;
+  count: number;
+  label: string;
+};
+
+export type LegacyDailyReceivedPaymentsExecutiveReport = {
+  collectionByBranch: LegacyDailyReceivedPaymentsExecutiveBreakdownPoint[];
+  collectionByPaymentPeriod: LegacyDailyReceivedPaymentsExecutiveBreakdownPoint[];
+  collectionByProgram: LegacyDailyReceivedPaymentsExecutiveBreakdownPoint[];
+  dailyCollectionTrend: LegacyDailyReceivedPaymentsExecutiveTrendPoint[];
+  fullyPaidStudents: number;
+  generatedAt: string;
+  importBatchesAwaitingReview: number;
+  notPaidStudents: number;
+  notYetChargedStudents: number;
+  partiallyPaidStudents: number;
+  postedTransactionCount: number;
+  referenceConflicts: number;
+  totalCollectedAmount: number;
+  uniqueStudentsWhoPaid: number;
+  unmatchedPayments: number;
+};

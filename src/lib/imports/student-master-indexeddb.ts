@@ -4,6 +4,12 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { financeStudentDetails, financeStudentRecords } from "@/lib/demo-data";
 import {
+  openPrototypeIndexedDatabase,
+  prototypeIndexedDbName,
+  prototypeIndexedDbStoreNames,
+  prototypeIndexedDbVersion,
+} from "@/lib/imports/prototype-indexeddb-schema";
+import {
   buildPrototypeFinanceStudentDetails,
   buildPrototypeStudentMasterPosting,
 } from "@/lib/imports/student-master-prototype-store";
@@ -15,14 +21,14 @@ import type {
 } from "@/types/student-master-posting";
 import type { StudentMasterImportRow, StudentMasterSavedResolution, StudentMasterStoredResolution } from "@/types/student-master";
 
-export const prototypeStudentMasterDbName = "AMCERPPrototypeDB";
-export const prototypeStudentMasterDbVersion = 1;
+export const prototypeStudentMasterDbName = prototypeIndexedDbName;
+export const prototypeStudentMasterDbVersion = prototypeIndexedDbVersion;
 export const prototypeStudentMasterStoreNames = {
-  conflictResolutions: "conflictResolutions",
-  enrollments: "enrollments",
-  studentImportBatches: "studentImportBatches",
-  studentImportSourceRows: "studentImportSourceRows",
-  students: "students",
+  conflictResolutions: prototypeIndexedDbStoreNames.conflictResolutions,
+  enrollments: prototypeIndexedDbStoreNames.enrollments,
+  studentImportBatches: prototypeIndexedDbStoreNames.studentImportBatches,
+  studentImportSourceRows: prototypeIndexedDbStoreNames.studentImportSourceRows,
+  students: prototypeIndexedDbStoreNames.students,
 } as const;
 
 const prototypeStudentMasterLegacyStoreKey = "amc-erp:prototype-student-master-store";
@@ -203,73 +209,7 @@ function openPrototypeStudentMasterDatabase() {
     return prototypeStudentMasterDatabasePromise;
   }
 
-  prototypeStudentMasterDatabasePromise = new Promise<PrototypeStudentMasterDatabase>((resolve, reject) => {
-    const request = window.indexedDB.open(prototypeStudentMasterDbName, prototypeStudentMasterDbVersion);
-
-    request.onupgradeneeded = () => {
-      const db = request.result;
-
-      if (!db.objectStoreNames.contains(prototypeStudentMasterStoreNames.students)) {
-        const studentsStore = db.createObjectStore(prototypeStudentMasterStoreNames.students, {
-          keyPath: prototypeStudentMasterStudentKeyPath,
-        });
-        studentsStore.createIndex("academicYear", "academicYear", { unique: false });
-        studentsStore.createIndex("program", "program", { unique: false });
-        studentsStore.createIndex("branch", "branch", { unique: false });
-        studentsStore.createIndex("paymentStatus", "paymentStatus", { unique: false });
-        studentsStore.createIndex("financialClearance", "financialClearance", { unique: false });
-        studentsStore.createIndex("recordStatus", "recordStatus", { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains(prototypeStudentMasterStoreNames.enrollments)) {
-        const enrollmentsStore = db.createObjectStore(prototypeStudentMasterStoreNames.enrollments, {
-          keyPath: "enrollmentRecordId",
-        });
-        enrollmentsStore.createIndex("normalizedStudentId", "normalizedStudentId", { unique: false });
-        enrollmentsStore.createIndex("batchId", "batchId", { unique: false });
-        enrollmentsStore.createIndex("academicYear", "academicYear", { unique: false });
-        enrollmentsStore.createIndex("program", "program", { unique: false });
-        enrollmentsStore.createIndex("branch", "branch", { unique: false });
-        enrollmentsStore.createIndex("postingStatus", "postingStatus", { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains(prototypeStudentMasterStoreNames.studentImportBatches)) {
-        const batchesStore = db.createObjectStore(prototypeStudentMasterStoreNames.studentImportBatches, {
-          keyPath: "batchId",
-        });
-        batchesStore.createIndex("postedAt", "postedAt", { unique: false });
-        batchesStore.createIndex("status", "status", { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains(prototypeStudentMasterStoreNames.studentImportSourceRows)) {
-        const sourceRowsStore = db.createObjectStore(prototypeStudentMasterStoreNames.studentImportSourceRows, {
-          keyPath: "sourceRowKey",
-        });
-        sourceRowsStore.createIndex("batchId", "batchId", { unique: false });
-        sourceRowsStore.createIndex("sourceRow", "sourceRow", { unique: false });
-        sourceRowsStore.createIndex("normalizedStudentId", "normalizedStudentId", { unique: false });
-        sourceRowsStore.createIndex("validationResult", "validationResult", { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains(prototypeStudentMasterStoreNames.conflictResolutions)) {
-        const conflictResolutionsStore = db.createObjectStore(prototypeStudentMasterStoreNames.conflictResolutions, {
-          keyPath: "resolutionId",
-        });
-        conflictResolutionsStore.createIndex("batchId", "batchId", { unique: false });
-        conflictResolutionsStore.createIndex("normalizedStudentId", "normalizedStudentId", { unique: false });
-        conflictResolutionsStore.createIndex("status", "status", { unique: false });
-        conflictResolutionsStore.createIndex("decision", "decision", { unique: false });
-      }
-    };
-
-    request.onsuccess = () => {
-      resolve(request.result);
-    };
-
-    request.onerror = () => {
-      reject(request.error ?? new Error("Unable to open the prototype Student Master database."));
-    };
-  });
+  prototypeStudentMasterDatabasePromise = openPrototypeIndexedDatabase() as Promise<PrototypeStudentMasterDatabase>;
 
   return prototypeStudentMasterDatabasePromise;
 }

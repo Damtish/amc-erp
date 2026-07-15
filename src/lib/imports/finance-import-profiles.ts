@@ -79,6 +79,8 @@ export const financeImportProfiles: readonly FinanceImportProfileDefinition[] = 
       "Matches existing Student Master records by normalized Student ID.",
       "Uses transaction reference and merchant reference to prevent duplicate posting.",
       "Supports XLSX, XLS, and CSV exports of the same legacy report.",
+      "Cumulative overlapping exports are deduplicated safely across date ranges.",
+      "Missing references and zero amounts remain visible for Finance review.",
       "Historical migration and ongoing daily imports use the same controls.",
     ],
   },

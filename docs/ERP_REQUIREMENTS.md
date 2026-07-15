@@ -137,13 +137,21 @@ This project will become a complete ERP and school management system for Africa 
 - The Periodic Student Payment / Fee Obligation Import defines what students owe.
 - The Legacy All Payments / Received Transaction Import defines what payments were received.
 - The Legacy Daily Received Payments Import defines historical everyday received transactions from XLSX, XLS, and CSV exports.
+- The prototype uses a shared browser-local IndexedDB database named `AMCERPPrototypeDB` for committed Student Master records and posted payment batches.
+- The daily received-payment workflow must persist posted payments, source-row audit records, allocations, issues, and batch metadata in IndexedDB so the prototype survives refreshes.
+- Daily received-payment matching must prefer committed Student Master records over older prototype/demo records when both exist.
+- Payment files must never create a student automatically.
 - Historical migration and ongoing imports use the same validation, reconciliation, duplicate-prevention, audit, and approval controls.
+- Executive reporting datasets must be derived only from committed records after posting and must never invent uncommitted collections.
 - Historical batches must support batch types such as Student Master Migration, Historical Fee Obligation Migration, Historical Received Transaction Migration, Ongoing Student Update, Ongoing Fee Obligation Import, and Ongoing Received Transaction Import.
 - Historical batch statuses must support Draft, Reading File, Validating, Review Required, Reconciliation Required, Ready to Submit, Awaiting Approval, Approved, Posting, Posted, Rejected, and Rolled Back.
 - Every batch must surface filename, file type, import profile, source rows, processed rows, new records, existing records, duplicate rows, unmatched students, warnings, errors, source total, importable total, difference, submitted by, approved by, and timestamps.
 - Historical everyday received-payment imports must preserve raw fields for name, phone, payment status, student ID, Bills, grade, reference, merchant reference, total amount, registeredOn, and paidOn.
-- The daily received-payments profile must match on normalized Student ID, preserve raw and normalized values separately, and classify each row as New Transaction, Already Imported, Potential Duplicate, Unmatched Student, Reference Conflict, or Error.
+- The daily received-payments profile must match on normalized Student ID, preserve raw and normalized values separately, and classify each row as New Transaction, Already Imported, Potential Duplicate, Review Required, Zero Amount – Review Required, Unmatched Student, Reference Conflict, or Error.
+- Cumulative daily received-payment exports may overlap across date ranges, and overlapping uploads must be deduplicated using transaction reference, merchant reference, and review fingerprints when references are missing.
+- Rows with missing references or zero amounts must remain visible for Finance review and must not be silently posted.
 - Legacy received transactions must match Student Master by normalized Student ID and must never create a student automatically.
+- Posted daily receipts must later drive Finance-visible student payment history, payment totals, and collections reporting without inventing fee obligations.
 - Periodic payment imports must match an existing Student Master record by normalized Student ID.
 - Received transaction imports must match an existing Student Master record by normalized Student ID.
 - Payment imports must not automatically create new students.
@@ -169,6 +177,7 @@ This project will become a complete ERP and school management system for Africa 
 - IndexedDB is prototype persistence only and exists so the browser can retain posted data across refreshes during local testing.
 - Production will require a server database with server-side transaction processing and audit persistence.
 - LocalStorage may only be used for small settings, version flags, and other lightweight UI preferences.
+- Development diagnostics may distinguish committed Student Master records, older prototype/demo records, and records missing a valid batch reference. Demo rows may be archived only after explicit review.
 
 ### Finance Report Export
 

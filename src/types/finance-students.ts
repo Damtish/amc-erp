@@ -5,7 +5,10 @@ export type StudentPaymentStatus =
   | "Partially Paid"
   | "Not Paid"
   | "Pending Verification"
-  | "Not Yet Charged";
+  | "Not Yet Charged"
+  | "Payment Received"
+  | "Multiple Payments Received"
+  | "Payment Review Required";
 
 export type FinanceStudentRecord = {
   id: string;

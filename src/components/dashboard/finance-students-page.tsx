@@ -9,6 +9,10 @@ import {
   usePrototypeStudentMasterStore,
 } from "@/lib/imports/student-master-indexeddb";
 import {
+  loadPrototypeDailyReceivedPaymentsRecords,
+  usePrototypeDailyReceivedPaymentsStore,
+} from "@/lib/imports/daily-received-payments-indexeddb";
+import {
   buildFinanceStudentExportRows,
   buildFinanceStudentsAuditEvent,
   buildFinanceStudentsExportFileName,
@@ -23,6 +27,7 @@ import type {
   StudentPaymentStatus,
 } from "@/types/finance-students";
 import type { PrototypeFinanceStudentDetail, PrototypeStudentMasterRecordStatus } from "@/types/student-master-posting";
+import type { LegacyDailyReceivedPaymentRecord } from "@/types/received-transactions";
 import type { SummaryCard } from "@/types/dashboard";
 
 const studentStatusOptions = ["All Student Statuses", "Active", "Inactive", "Pending"];
@@ -59,6 +64,9 @@ const paymentStatusTone: Record<StudentPaymentStatus, string> = {
   "Not Paid": "bg-rose-50 text-rose-800 border-rose-200",
   "Pending Verification": "bg-sky-50 text-sky-800 border-sky-200",
   "Not Yet Charged": "bg-slate-50 text-slate-800 border-slate-200",
+  "Payment Received": "bg-emerald-50 text-emerald-800 border-emerald-200",
+  "Multiple Payments Received": "bg-sky-50 text-sky-800 border-sky-200",
+  "Payment Review Required": "bg-amber-50 text-amber-800 border-amber-200",
 };
 
 const clearanceTone: Record<StudentFinancialClearance, string> = {
@@ -138,9 +146,13 @@ function matchesFilter(value: string, filter: string) {
 export function FinanceStudentsPage() {
   const { academicYear, branch } = useFinanceShell();
   const { store: prototypeStudentMasterRuntime } = usePrototypeStudentMasterStore();
+  const { store: prototypeDailyReceivedPaymentsRuntime } = usePrototypeDailyReceivedPaymentsStore();
   const [prototypeStudents, setPrototypeStudents] = useState<PrototypeFinanceStudentDetail[]>([]);
+  const [dailyPaymentRecords, setDailyPaymentRecords] = useState<LegacyDailyReceivedPaymentRecord[]>([]);
   const [studentsLoading, setStudentsLoading] = useState(true);
+  const [paymentsLoading, setPaymentsLoading] = useState(true);
   const [studentsError, setStudentsError] = useState<string | null>(null);
+  const [paymentsError, setPaymentsError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [program, setProgram] = useState<string>("All Programs");
   const [intakeSection, setIntakeSection] = useState<string>("All Intake/Sections");
@@ -152,6 +164,7 @@ export function FinanceStudentsPage() {
   const [openActionsStudentId, setOpenActionsStudentId] = useState<string | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [archivedDemoStudentIds, setArchivedDemoStudentIds] = useState<Set<string>>(new Set());
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const pageSize = 25;
 
@@ -230,6 +243,68 @@ export function FinanceStudentsPage() {
     };
   }, [prototypeStudentMasterRuntime.lastUpdatedVersion]);
 
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadPayments() {
+      setPaymentsLoading(true);
+
+      try {
+        const records = await loadPrototypeDailyReceivedPaymentsRecords();
+        if (cancelled) {
+          return;
+        }
+
+        setDailyPaymentRecords(records);
+        setPaymentsError(null);
+      } catch (error) {
+        console.warn("Unable to load the daily received-payment prototype dataset from IndexedDB.", error);
+        if (cancelled) {
+          return;
+        }
+
+        setDailyPaymentRecords([]);
+        setPaymentsError("Daily payment history could not be loaded right now.");
+      } finally {
+        if (!cancelled) {
+          setPaymentsLoading(false);
+        }
+      }
+    }
+
+    void loadPayments();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [prototypeDailyReceivedPaymentsRuntime.lastUpdatedVersion]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      try {
+        const raw = window.localStorage.getItem("amc-erp:archived-demo-students");
+        if (!raw) {
+          setArchivedDemoStudentIds(new Set());
+          return;
+        }
+
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          setArchivedDemoStudentIds(new Set(parsed.filter((item): item is string => typeof item === "string")));
+        }
+      } catch (error) {
+        console.warn("Unable to read archived demo student IDs.", error);
+        setArchivedDemoStudentIds(new Set());
+      }
+    }, 0);
+
+    return () => window.clearTimeout(timer);
+  }, []);
+
   const programOptions = useMemo(
     () => ["All Programs", ...new Set(prototypeStudents.map((item) => item.program))],
     [prototypeStudents],
@@ -247,19 +322,110 @@ export function FinanceStudentsPage() {
     [prototypeStudents],
   );
 
-  const selectedStudent = useMemo<PrototypeFinanceStudentDetail | undefined>(
-    () => prototypeStudents.find((item) => item.id === selectedStudentId),
-    [prototypeStudents, selectedStudentId],
+  const paymentSummaryByStudentId = useMemo(() => {
+    const map = new Map<string, {
+      amountPaid: number;
+      hasReviewIssue: boolean;
+      latestPaymentDate: string;
+      paidPeriods: Set<string>;
+      paymentCount: number;
+      paymentHistory: LegacyDailyReceivedPaymentRecord[];
+    }>();
+
+    for (const record of dailyPaymentRecords) {
+      const studentId = record.normalizedStudentId;
+      const existing = map.get(studentId) ?? {
+        amountPaid: 0,
+        hasReviewIssue: false,
+        latestPaymentDate: "",
+        paidPeriods: new Set<string>(),
+        paymentCount: 0,
+        paymentHistory: [],
+      };
+
+      existing.amountPaid += record.amount;
+      existing.hasReviewIssue ||= record.validationResult === "Error" || record.classification !== "New Transaction";
+      existing.latestPaymentDate = !existing.latestPaymentDate || record.paidOn > existing.latestPaymentDate ? record.paidOn : existing.latestPaymentDate;
+      if (record.paymentPeriod) {
+        existing.paidPeriods.add(record.paymentPeriod);
+      }
+      existing.paymentCount += 1;
+      existing.paymentHistory.push(record);
+      map.set(studentId, existing);
+    }
+
+    return map;
+  }, [dailyPaymentRecords]);
+
+  type FinanceStudentDisplayRecord = PrototypeFinanceStudentDetail & {
+    displayOrigin: "Committed Student Master" | "Older Prototype/Demo Data" | "Without valid Student Master batch reference";
+    latestPaymentDate: string;
+    paidPeriods: string[];
+    paymentActivityStatus: string;
+    paymentCount: number;
+    paymentHistory: LegacyDailyReceivedPaymentRecord[];
+  };
+
+  const displayStudents = useMemo<FinanceStudentDisplayRecord[]>(() => {
+    return prototypeStudents
+      .filter((student) => {
+        const isArchivedDemo = archivedDemoStudentIds.has(student.normalizedStudentId || student.canonicalStudentId || student.id);
+        return !isArchivedDemo;
+      })
+      .map((student) => {
+        const studentId = student.normalizedStudentId || student.canonicalStudentId || student.id;
+        const paymentSummary = paymentSummaryByStudentId.get(studentId) ?? null;
+        const paymentCount = paymentSummary?.paymentCount ?? 0;
+        const amountPaid = paymentSummary ? paymentSummary.amountPaid : student.amountPaid;
+        const latestPaymentDate = paymentSummary?.latestPaymentDate ?? "";
+        const paidPeriods = paymentSummary ? Array.from(paymentSummary.paidPeriods) : [];
+        const paymentActivityStatus =
+          paymentSummary && paymentSummary.hasReviewIssue
+            ? "Payment Review Required"
+            : paymentCount > 1
+              ? "Multiple Payments Received"
+              : paymentCount === 1
+                ? "Payment Received"
+                : student.amountDue === 0
+                  ? "Not Yet Charged"
+                  : student.paymentStatus;
+
+        const origin =
+          student.recordStatus === "Posted" && student.studentMasterImportBatch && student.studentMasterImportBatch !== "Seed Student Data"
+            ? "Committed Student Master"
+            : student.studentMasterImportBatch === "Seed Student Data" || student.recordStatus === "Seeded"
+              ? "Older Prototype/Demo Data"
+              : "Without valid Student Master batch reference";
+
+        return {
+          ...student,
+          amountPaid,
+          balance: Math.max(student.amountDue - amountPaid, 0),
+          displayOrigin: origin,
+          latestPaymentDate,
+          paidPeriods,
+          paymentActivityStatus,
+          paymentCount,
+          totalPayments: amountPaid,
+          paymentStatus: paymentActivityStatus as StudentPaymentStatus,
+          paymentHistory: paymentSummary?.paymentHistory ?? [],
+        };
+      });
+  }, [archivedDemoStudentIds, paymentSummaryByStudentId, prototypeStudents]);
+
+  const selectedStudent = useMemo<FinanceStudentDisplayRecord | undefined>(
+    () => displayStudents.find((item) => item.id === selectedStudentId),
+    [displayStudents, selectedStudentId],
   );
 
   const scopedStudents = useMemo(() => {
-    return prototypeStudents.filter((student) => {
+    return displayStudents.filter((student) => {
       const matchesAcademicYear = student.academicYear === academicYear;
       const matchesBranch = branch === "All Branches" || student.branch === branch;
 
       return matchesAcademicYear && matchesBranch;
     });
-  }, [academicYear, branch, prototypeStudents]);
+  }, [academicYear, branch, displayStudents]);
 
   const filteredStudents = useMemo(() => {
     const searchQuery = search.toLowerCase().trim();
@@ -291,6 +457,36 @@ export function FinanceStudentsPage() {
   }, [financialClearance, intakeSection, paymentStatus, program, scopedStudents, search, studentStatus]);
 
   const summaryCards = useMemo(() => buildSummaryCards(filteredStudents), [filteredStudents]);
+  const studentOriginDiagnostics = useMemo(() => {
+    const rows = prototypeStudents.map((student) => {
+      const normalizedStudentId = student.normalizedStudentId || student.canonicalStudentId || student.id;
+      const hasValidBatchReference = Boolean(student.studentMasterImportBatch && student.studentMasterImportBatch.startsWith("SMB-"));
+      const isDemoData = student.recordStatus === "Seeded" || student.studentMasterImportBatch === "Seed Student Data";
+      const origin = hasValidBatchReference
+        ? "Committed Student Master"
+        : isDemoData
+          ? "Older Prototype/Demo Data"
+          : "Without valid Student Master batch reference";
+
+      return {
+        batch: student.studentMasterImportBatch || "-",
+        id: normalizedStudentId,
+        isDemoData,
+        origin,
+      };
+    });
+
+    const committedCount = rows.filter((item) => item.origin === "Committed Student Master").length;
+    const demoCount = rows.filter((item) => item.origin === "Older Prototype/Demo Data").length;
+    const missingBatchCount = rows.filter((item) => item.origin === "Without valid Student Master batch reference").length;
+
+    return {
+      committedCount,
+      demoCount,
+      missingBatchCount,
+      rows: rows.slice(0, 8),
+    };
+  }, [prototypeStudents]);
   const totalPages = Math.max(1, Math.ceil(filteredStudents.length / pageSize));
   const effectiveCurrentPage = Math.min(currentPage, totalPages);
   const pageStartRecord = filteredStudents.length ? (effectiveCurrentPage - 1) * pageSize + 1 : 0;
@@ -366,8 +562,22 @@ export function FinanceStudentsPage() {
   function handleStudentAction(studentId: string, actionLabel: string) {
     setOpenActionsStudentId(null);
 
-    if (actionLabel === "View Finance Profile") {
+    if (actionLabel === "View Finance Profile" || actionLabel === "View Payment History") {
       setSelectedStudentId(studentId);
+    }
+  }
+
+  function handleArchiveDemoStudent(studentId: string) {
+    const nextIds = new Set(archivedDemoStudentIds);
+    nextIds.add(studentId);
+    setArchivedDemoStudentIds(nextIds);
+
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem("amc-erp:archived-demo-students", JSON.stringify(Array.from(nextIds)));
+      } catch (error) {
+        console.warn("Unable to archive the prototype demo student record.", error);
+      }
     }
   }
 
@@ -561,6 +771,57 @@ export function FinanceStudentsPage() {
         })}
       </section>
 
+      {studentOriginDiagnostics.demoCount > 0 || studentOriginDiagnostics.missingBatchCount > 0 ? (
+        <section className="rounded-3xl border border-amber-200 bg-amber-50 p-5 shadow-sm">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">Development Diagnostic</p>
+              <h3 className="mt-2 text-xl font-semibold text-slate-950">Student origin review</h3>
+              <p className="mt-1 text-sm text-slate-700">
+                Committed Student Master records remain separate from older prototype/demo data and rows without a valid batch reference.
+              </p>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-3">
+              <div className="rounded-2xl border border-white/80 bg-white px-4 py-3 text-sm">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Committed</p>
+                <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(studentOriginDiagnostics.committedCount)}</p>
+              </div>
+              <div className="rounded-2xl border border-white/80 bg-white px-4 py-3 text-sm">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Demo data</p>
+                <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(studentOriginDiagnostics.demoCount)}</p>
+              </div>
+              <div className="rounded-2xl border border-white/80 bg-white px-4 py-3 text-sm">
+                <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Missing batch</p>
+                <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(studentOriginDiagnostics.missingBatchCount)}</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-5 grid gap-3">
+            {studentOriginDiagnostics.rows.map((student) => (
+              <div key={student.id} className="rounded-2xl border border-white/80 bg-white p-4">
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-950">{student.id}</p>
+                    <p className="mt-1 text-sm text-slate-600">{student.origin}</p>
+                    <p className="mt-1 text-xs text-slate-500">{student.batch}</p>
+                  </div>
+                  {student.isDemoData ? (
+                    <button
+                      type="button"
+                      onClick={() => handleArchiveDemoStudent(student.id)}
+                      className="inline-flex items-center justify-center rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-900 transition hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                    >
+                      Archive demo record
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
       <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
           <div>
@@ -630,6 +891,16 @@ export function FinanceStudentsPage() {
         ) : studentsError ? (
           <p className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-900" role="alert">
             {studentsError}
+          </p>
+        ) : null}
+
+        {paymentsLoading ? (
+          <p className="mt-3 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm font-medium text-sky-900" role="status">
+            Loading posted received payments from IndexedDB...
+          </p>
+        ) : paymentsError ? (
+          <p className="mt-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-900" role="alert">
+            {paymentsError}
           </p>
         ) : null}
 
@@ -990,6 +1261,84 @@ export function FinanceStudentsPage() {
                     Outstanding balance
                   </p>
                   <p className="mt-1 font-semibold text-slate-950">{formatBirr(selectedStudent.balance)}</p>
+                </div>
+              </div>
+
+              <div className="mt-6">
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">
+                      Payment history
+                    </p>
+                    <h4 className="mt-2 text-lg font-semibold text-slate-950">
+                      Posted received payments for this student
+                    </h4>
+                  </div>
+                  <span className="text-sm text-slate-500">
+                    {selectedStudent.paymentActivityStatus}
+                  </span>
+                </div>
+
+                <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                    <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Amount paid</p>
+                    <p className="mt-1 font-semibold text-slate-950">{formatBirr(selectedStudent.amountPaid)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                    <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Latest payment date</p>
+                    <p className="mt-1 font-semibold text-slate-950">{selectedStudent.latestPaymentDate || "-"}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                    <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Number of payments</p>
+                    <p className="mt-1 font-semibold text-slate-950">{formatCount(selectedStudent.paymentCount)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                    <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Paid periods</p>
+                    <p className="mt-1 font-semibold text-slate-950">
+                      {selectedStudent.paidPeriods.length ? selectedStudent.paidPeriods.join(", ") : "-"}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-4 overflow-x-auto rounded-2xl border border-slate-200">
+                  {selectedStudent.paymentHistory.length ? (
+                    <table className="min-w-[980px] divide-y divide-slate-200">
+                      <thead className="bg-slate-50">
+                        <tr className="text-left text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
+                          <th className="px-4 py-3">Paid Date</th>
+                          <th className="px-4 py-3">Payment Period</th>
+                          <th className="px-4 py-3">Academic Year</th>
+                          <th className="px-4 py-3">Amount</th>
+                          <th className="px-4 py-3">Transaction Reference</th>
+                          <th className="px-4 py-3">Merchant Reference</th>
+                          <th className="px-4 py-3">Source Batch</th>
+                          <th className="px-4 py-3">Posting Status</th>
+                          <th className="px-4 py-3">Raw Status</th>
+                          <th className="px-4 py-3">Normalized Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 bg-white">
+                        {selectedStudent.paymentHistory.map((payment) => (
+                          <tr key={`${payment.batchId}:${payment.sourceRow}`} className="text-sm text-slate-700">
+                            <td className="px-4 py-4">{payment.paidOn}</td>
+                            <td className="px-4 py-4">{payment.paymentPeriod}</td>
+                            <td className="px-4 py-4">{payment.normalized.academicYear}</td>
+                            <td className="px-4 py-4 font-semibold text-slate-900">{formatBirr(payment.amount)}</td>
+                            <td className="px-4 py-4 font-mono text-xs text-slate-700">{payment.transactionReference || "-"}</td>
+                            <td className="px-4 py-4 font-mono text-xs text-slate-700">{payment.merchantReference || "-"}</td>
+                            <td className="px-4 py-4">{payment.batchId}</td>
+                            <td className="px-4 py-4">{payment.postingStatus}</td>
+                            <td className="px-4 py-4">{payment.rawPaymentStatus || "-"}</td>
+                            <td className="px-4 py-4">{payment.normalizedPaymentStatus || "-"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <div className="bg-white px-4 py-6 text-sm text-slate-600">
+                      No posted received payments have been recorded for this student yet.
+                    </div>
+                  )}
                 </div>
               </div>
 

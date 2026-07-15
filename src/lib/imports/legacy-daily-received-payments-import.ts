@@ -7,12 +7,15 @@ import {
 } from "@/lib/imports/finance-import-profiles";
 import type { ImportHeaderMapping, ImportSourceFileKind } from "@/types/imports";
 import type {
+  LegacyDailyReceivedPaymentsImportHistorySnapshot,
+  LegacyDailyReceivedPaymentsImportKnownStudent,
   LegacyDailyReceivedPaymentsImportParseResult,
   LegacyDailyReceivedPaymentsImportRawValues,
   LegacyDailyReceivedPaymentsImportRow,
   LegacyDailyReceivedPaymentsImportStatus,
   LegacyDailyReceivedPaymentsImportSummary,
   LegacyDailyReceivedPaymentsImportWarningCode,
+  LegacyDailyReceivedPaymentsImportSignature,
 } from "@/types/received-transactions";
 
 export { legacyDailyReceivedPaymentsImportProfileName };
@@ -94,32 +97,16 @@ const monthAliases = new Map<string, (typeof monthOrder)[number]>([
   ["nehasi", "Nehase"],
 ]);
 
-type RowSignature = {
-  academicYear: string;
-  amountText: string;
-  billsPeriod: string;
-  historicalGrade: string;
-  merchantReference: string;
-  paidOn: string;
-  paymentStatus: string;
-  reference: string;
-  studentId: string;
-};
-
-type KnownStudentEntry = {
-  fullName: string;
-  studentId: string;
-};
-
 export type LegacyDailyReceivedPaymentsImportOptions = {
-  knownStudents?: ReadonlyArray<KnownStudentEntry>;
+  knownStudents?: ReadonlyArray<LegacyDailyReceivedPaymentsImportKnownStudent>;
+  seedHistory?: LegacyDailyReceivedPaymentsImportHistorySnapshot | null;
 };
 
 type DailyImportHistory = {
   batchKeys: Set<string>;
-  fingerprintKeys: Map<string, RowSignature>;
-  merchantReferenceKeys: Map<string, RowSignature>;
-  transactionReferenceKeys: Map<string, RowSignature>;
+  fingerprintKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
+  merchantReferenceKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
+  transactionReferenceKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
 };
 
 const globalDailyHistory = globalThis as typeof globalThis & {
@@ -128,9 +115,9 @@ const globalDailyHistory = globalThis as typeof globalThis & {
 
 const dailyImportHistory: DailyImportHistory = (globalDailyHistory.__amcDailyImportHistory ??= {
   batchKeys: new Set<string>(),
-  fingerprintKeys: new Map<string, RowSignature>(),
-  merchantReferenceKeys: new Map<string, RowSignature>(),
-  transactionReferenceKeys: new Map<string, RowSignature>(),
+  fingerprintKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
+  merchantReferenceKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
+  transactionReferenceKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
 });
 
 function normalizeHeaderKey(value: string) {
@@ -323,27 +310,40 @@ function buildRawValues(row: string[], indexByColumn: Partial<Record<(typeof exp
   return rawValues;
 }
 
-function normalizeKnownStudents(knownStudents?: ReadonlyArray<KnownStudentEntry>) {
-  const lookup = new Map<string, string>();
-
-  for (const student of knownStudents ?? []) {
-    const studentId = normalizeStudentId(student.studentId);
-    const fullName = normalizeText(student.fullName);
-
-    if (studentId) {
-      lookup.set(studentId, fullName);
-    }
-  }
-
-  return lookup;
+function normalizeKnownStudents(knownStudents?: ReadonlyArray<LegacyDailyReceivedPaymentsImportKnownStudent>) {
+  return (knownStudents ?? []).map((student) => ({
+    fullName: normalizeText(student.fullName),
+    sourceKind: student.sourceKind,
+    studentId: normalizeStudentId(student.studentId),
+  }));
 }
 
-function createHistoryKey(checksum: string, signature: RowSignature) {
+export function seedLegacyDailyReceivedPaymentsImportHistory(
+  snapshot: LegacyDailyReceivedPaymentsImportHistorySnapshot | null | undefined,
+) {
+  for (const batchKey of snapshot?.batchKeys ?? []) {
+    dailyImportHistory.batchKeys.add(batchKey);
+  }
+
+  for (const [key, signature] of snapshot?.fingerprintKeys ?? []) {
+    dailyImportHistory.fingerprintKeys.set(key, signature);
+  }
+
+  for (const [key, signature] of snapshot?.merchantReferenceKeys ?? []) {
+    dailyImportHistory.merchantReferenceKeys.set(key, signature);
+  }
+
+  for (const [key, signature] of snapshot?.transactionReferenceKeys ?? []) {
+    dailyImportHistory.transactionReferenceKeys.set(key, signature);
+  }
+}
+
+function createHistoryKey(checksum: string, signature: LegacyDailyReceivedPaymentsImportSignature) {
   const referenceKey = signature.reference || signature.merchantReference || signature.amountText || signature.paidOn;
   return [checksum, referenceKey].join("|");
 }
 
-function createFingerprintKey(signature: RowSignature) {
+function createFingerprintKey(signature: LegacyDailyReceivedPaymentsImportSignature) {
   return [
     signature.studentId,
     signature.amountText,
@@ -355,7 +355,7 @@ function createFingerprintKey(signature: RowSignature) {
   ].join("|");
 }
 
-function sameSignature(left: RowSignature, right: RowSignature) {
+function sameSignature(left: LegacyDailyReceivedPaymentsImportSignature, right: LegacyDailyReceivedPaymentsImportSignature) {
   return (
     left.studentId === right.studentId &&
     left.amountText === right.amountText &&
@@ -370,34 +370,43 @@ function sameSignature(left: RowSignature, right: RowSignature) {
 function buildStudentMatchResult(
   normalizedStudentId: string,
   rawName: string,
-  knownStudents: Map<string, string>,
-): "Matched Student" | "Unmatched Student" | "Student Identity Conflict" {
+  knownStudents: ReadonlyArray<LegacyDailyReceivedPaymentsImportKnownStudent>,
+): "Matched Student" | "Unmatched Student" | "Ambiguous Student Match" | "Student Identity Conflict" {
   if (!normalizedStudentId) {
     return "Unmatched Student";
   }
 
-  const knownName = knownStudents.get(normalizedStudentId);
+  const matches = knownStudents.filter((student) => normalizeStudentId(student.studentId) === normalizedStudentId);
 
-  if (!knownName) {
+  if (!matches.length) {
     return "Unmatched Student";
   }
 
-  if (normalizeText(rawName).toLowerCase() === knownName.toLowerCase()) {
+  const preferredMatches = matches.filter((student) => student.sourceKind === "Committed Student Master");
+  const candidates = preferredMatches.length ? preferredMatches : matches;
+  const normalizedRawName = normalizeText(rawName).toLowerCase();
+  const candidateNames = new Set(candidates.map((student) => normalizeText(student.fullName).toLowerCase()));
+
+  if (candidates.some((student) => normalizeText(student.fullName).toLowerCase() === normalizedRawName)) {
     return "Matched Student";
   }
 
-  return "Student Identity Conflict";
+  if (candidateNames.size > 1) {
+    return "Ambiguous Student Match";
+  }
+
+  return candidates.length > 1 ? "Ambiguous Student Match" : "Student Identity Conflict";
 }
 
 function createRow(
   row: string[],
   sourceRowNumber: number,
   indexByColumn: Partial<Record<(typeof expectedColumns)[number], number>>,
-  knownStudents: Map<string, string>,
+  knownStudents: ReadonlyArray<LegacyDailyReceivedPaymentsImportKnownStudent>,
   fileChecksum: string,
-  fileTransactionHistory: Map<string, RowSignature>,
-  fileMerchantHistory: Map<string, RowSignature>,
-  fileFingerprintHistory: Map<string, RowSignature>,
+  fileTransactionHistory: Map<string, LegacyDailyReceivedPaymentsImportSignature>,
+  fileMerchantHistory: Map<string, LegacyDailyReceivedPaymentsImportSignature>,
+  fileFingerprintHistory: Map<string, LegacyDailyReceivedPaymentsImportSignature>,
 ) {
   const rawValues = buildRawValues(row, indexByColumn);
   const normalizedStudentId = normalizeStudentId(rawValues.studentId);
@@ -411,8 +420,10 @@ function createRow(
   const normalizedReference = normalizeText(rawValues.reference);
   const normalizedMerchantReference = normalizeText(rawValues.merchantReference);
   const normalizedRegisteredOn = normalizePaidDate(rawValues.registeredOn);
+  const isZeroAmount = normalizedAmount === 0;
+  const hasMissingReferences = !normalizedReference && !normalizedMerchantReference;
   const studentMatchResult = buildStudentMatchResult(normalizedStudentId, rawValues.name, knownStudents);
-  const signature: RowSignature = {
+  const signature: LegacyDailyReceivedPaymentsImportSignature = {
     academicYear: bills.academicYear,
     amountText: normalizedAmountText,
     billsPeriod: bills.period,
@@ -481,9 +492,14 @@ function createRow(
     notes.push(`Bills month normalized to ${bills.period}.`);
   }
 
-  if (!normalizedReference && !normalizedMerchantReference) {
+  if (hasMissingReferences) {
     warningCodes.push("missing-references");
     notes.push("Transaction reference and merchant reference are both missing.");
+  }
+
+  if (isZeroAmount) {
+    warningCodes.push("zero-amount-review");
+    notes.push("Zero amount transaction requires Finance review before posting.");
   }
 
   if (normalizedHistoricalGrade) {
@@ -520,12 +536,24 @@ function createRow(
   } else if (importedTransactionConflict || importedMerchantConflict || importedFingerprintConflict) {
     classification = "Reference Conflict";
     notes.push("Transaction reference conflicts with a previously imported record.");
+  } else if (isZeroAmount) {
+    classification = "Zero Amount – Review Required";
+    notes.push("Zero amount rows require manual Finance review before posting.");
+  } else if (hasMissingReferences) {
+    classification = "Review Required";
+    notes.push("Missing references require manual Finance review before posting.");
   } else if (alreadyImportedTransaction || alreadyImportedMerchant || alreadyImportedFingerprint || dailyImportHistory.batchKeys.has(historyKey)) {
     classification = "Already Imported";
     notes.push("This transaction fingerprint already exists in the import history.");
   } else if (previousTransaction || previousMerchant || previousFingerprint) {
     classification = "Potential Duplicate";
     notes.push("This row matches another transaction pattern in the current workbook.");
+  } else if (studentMatchResult === "Ambiguous Student Match") {
+    classification = "Error";
+    notes.push("The student ID matched multiple possible student records and requires review.");
+  } else if (studentMatchResult === "Student Identity Conflict") {
+    classification = "Error";
+    notes.push("The student ID matched a student record, but the source name did not match.");
   } else if (studentMatchResult === "Unmatched Student") {
     classification = "Unmatched Student";
     notes.push("The student ID was not matched to the known student directory.");
@@ -593,6 +621,7 @@ function summarizeRows(rows: LegacyDailyReceivedPaymentsImportRow[]): LegacyDail
   const potentialDuplicateRows = rows.filter((row) => row.classification === "Potential Duplicate").length;
   const referenceConflictRows = rows.filter((row) => row.classification === "Reference Conflict").length;
   const unmatchedStudentRows = rows.filter((row) => row.classification === "Unmatched Student").length;
+  const reviewRequiredRows = rows.filter((row) => ["Review Required", "Zero Amount – Review Required"].includes(row.classification)).length;
   const newRows = rows.filter((row) => row.classification === "New Transaction").length;
   const matchedStudentRows = rows.filter((row) => row.studentMatchResult === "Matched Student").length;
   const totalAmount = rows.reduce((sum, row) => sum + (row.normalized.amount ?? 0), 0);
@@ -603,7 +632,7 @@ function summarizeRows(rows: LegacyDailyReceivedPaymentsImportRow[]): LegacyDail
     .filter((row) => row.classification === "Already Imported")
     .reduce((sum, row) => sum + (row.normalized.amount ?? 0), 0);
   const reviewRequiredTotal = rows
-    .filter((row) => ["Potential Duplicate", "Unmatched Student", "Reference Conflict"].includes(row.classification))
+    .filter((row) => ["Potential Duplicate", "Unmatched Student", "Reference Conflict", "Review Required", "Zero Amount – Review Required"].includes(row.classification))
     .reduce((sum, row) => sum + (row.normalized.amount ?? 0), 0);
   const importableTotal = totalAmount - rows
     .filter((row) => row.validationResult === "Error")
@@ -622,6 +651,7 @@ function summarizeRows(rows: LegacyDailyReceivedPaymentsImportRow[]): LegacyDail
   ).size;
   const missingBillsRows = rows.filter((row) => row.warningCodes.includes("missing-bills")).length;
   const missingReferenceRows = rows.filter((row) => row.warningCodes.includes("missing-references")).length;
+  const zeroAmountRows = rows.filter((row) => row.warningCodes.includes("zero-amount-review")).length;
   const rawRegisteredOnMissingRows = rows.filter((row) => row.warningCodes.includes("registered-on-missing")).length;
 
   const paymentDateValues = rows
@@ -679,6 +709,7 @@ function summarizeRows(rows: LegacyDailyReceivedPaymentsImportRow[]): LegacyDail
     processedRows,
     rawRegisteredOnMissingRows,
     referenceConflictRows,
+    reviewRequiredRows,
     reviewRequiredTotal,
     sourceRows,
     sourceTotal: totalAmount,
@@ -691,6 +722,7 @@ function summarizeRows(rows: LegacyDailyReceivedPaymentsImportRow[]): LegacyDail
     uniqueTransactionReferences,
     unmatchedStudentRows,
     warningRows,
+    zeroAmountRows,
   };
 }
 
@@ -710,11 +742,11 @@ async function readWorkbook(file: File, detectedFormat: ImportSourceFileKind) {
 
 function parseRowsFromSheet(
   sheet: XLSX.WorkSheet,
-  knownStudents: Map<string, string>,
+  knownStudents: ReadonlyArray<LegacyDailyReceivedPaymentsImportKnownStudent>,
   fileChecksum: string,
-  fileTransactionHistory: Map<string, RowSignature>,
-  fileMerchantHistory: Map<string, RowSignature>,
-  fileFingerprintHistory: Map<string, RowSignature>,
+  fileTransactionHistory: Map<string, LegacyDailyReceivedPaymentsImportSignature>,
+  fileMerchantHistory: Map<string, LegacyDailyReceivedPaymentsImportSignature>,
+  fileFingerprintHistory: Map<string, LegacyDailyReceivedPaymentsImportSignature>,
 ) {
   const matrix = XLSX.utils.sheet_to_json(sheet, {
     blankrows: true,
@@ -771,7 +803,7 @@ function parseRowsFromSheet(
 
 function updateHistoryWithRows(rows: LegacyDailyReceivedPaymentsImportRow[], checksum: string) {
   for (const row of rows) {
-    const signature: RowSignature = {
+    const signature: LegacyDailyReceivedPaymentsImportSignature = {
       academicYear: row.normalized.academicYear,
       amountText: row.normalized.amount === null ? "" : formatAmountText(row.normalized.amount),
       billsPeriod: row.normalized.billsPeriod,
@@ -802,6 +834,10 @@ export async function parseLegacyDailyReceivedPaymentsImport(
   file: File,
   options: LegacyDailyReceivedPaymentsImportOptions = {},
 ): Promise<LegacyDailyReceivedPaymentsImportParseResult> {
+  if (options.seedHistory) {
+    seedLegacyDailyReceivedPaymentsImportHistory(options.seedHistory);
+  }
+
   const detectedFormat = await detectWorkbookFormat(file);
   const checksum = await calculateChecksum(file);
   const workbook = await readWorkbook(file, detectedFormat);
@@ -811,9 +847,9 @@ export async function parseLegacyDailyReceivedPaymentsImport(
   let headerMapping: ImportHeaderMapping | null = null;
   let profileMatched = false;
   const knownStudents = normalizeKnownStudents(options.knownStudents);
-  const fileTransactionHistory = new Map<string, RowSignature>();
-  const fileMerchantHistory = new Map<string, RowSignature>();
-  const fileFingerprintHistory = new Map<string, RowSignature>();
+  const fileTransactionHistory = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
+  const fileMerchantHistory = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
+  const fileFingerprintHistory = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
 
   for (const sheetName of worksheetNames) {
     const sheet = workbook.Sheets[sheetName];
@@ -857,6 +893,14 @@ export async function parseLegacyDailyReceivedPaymentsImport(
 
   if (summary.referenceConflictRows > 0) {
     warnings.push(`${summary.referenceConflictRows} row(s) contain reference conflicts.`);
+  }
+
+  if (summary.reviewRequiredRows > 0) {
+    warnings.push(`${summary.reviewRequiredRows} row(s) require Finance review before posting.`);
+  }
+
+  if (summary.zeroAmountRows > 0) {
+    warnings.push(`${summary.zeroAmountRows} zero-amount row(s) were preserved for review.`);
   }
 
   if (summary.unmatchedStudentRows > 0) {

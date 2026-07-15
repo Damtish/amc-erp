@@ -116,6 +116,11 @@ The Finance import system treats these profiles as separate and purpose-specific
    - Defines everyday historical received transactions exported from the legacy payment system.
    - Uses normalized Student ID for matching and reference fields for duplicate prevention.
    - Supports XLSX, XLS, and CSV exports.
+   - Supports `Historical Received-Payment Migration` and `Daily Received-Payment Import` batch modes.
+   - Persists committed batches in the prototype IndexedDB stores `payments`, `paymentImportBatches`, `paymentImportSourceRows`, `paymentAllocations`, and `paymentImportIssues`.
+   - Cumulative overlapping reports are expected and may safely repeat earlier dates such as July 1-13, July 1-14, July 1-15, and July 1-31.
+   - When references are missing, the importer preserves the row and uses a review fingerprint before any posting decision is made.
+   - Zero-amount rows remain visible and require Finance review before posting.
 
 ## Historical Migration Order
 
@@ -166,15 +171,16 @@ The legacy everyday received-payments workbook is a historical received-payment 
 
 ### Historical Facts to Calculate from the File
 
-- Source rows: 21
-- Processed rows: 21
-- Unique normalized student IDs: 16
-- Source total: ETB 97,850
-- Importable total before student matching: ETB 97,850
-- Unique transaction references: 21
-- Unique merchant references: 21
-- Exact duplicate rows: 0
-- Paid date: 2026-07-13
+- Source rows: 1,419
+- Processed rows: 1,419
+- Unique normalized student IDs: 1,375
+- Source total: ETB 4,340,300
+- Importable total before student matching: ETB 4,340,300
+- Unique transaction references: 1,417
+- Unique merchant references: 1,417
+- Missing transaction/merchant reference rows: 2
+- Zero-amount rows: 1
+- Date range: 2026-07-01 through 2026-07-14
 - Status values: raw `Recieved`
 - Registered-on values: raw `-`
 
@@ -205,6 +211,8 @@ The legacy everyday received-payments workbook is a historical received-payment 
   - New Transaction
   - Already Imported
   - Potential Duplicate
+  - Review Required
+  - Zero Amount – Review Required
   - Unmatched Student
   - Reference Conflict
   - Error
@@ -229,12 +237,14 @@ The legacy everyday received-payments workbook is a historical received-payment 
 - Unmatched students
 - Reference conflicts
 - Missing-reference rows
+- Zero-amount rows
 - Warning rows
 - Error rows
 - Source total
 - New transaction total
 - Already imported total
 - Review-required total
+- Amount posted
 - Difference
 
 ### Posting Rules
@@ -246,6 +256,9 @@ The legacy everyday received-payments workbook is a historical received-payment 
 - Daily received-payment imports and periodic fee imports use the same duplicate-prevention, matching, reconciliation, approval, and audit controls.
 - No row may be silently skipped.
 - Historical migration and ongoing daily imports use the same duplicate prevention, student matching, reconciliation, approval, and audit controls.
+- Posted daily received-payment batches must persist in IndexedDB with payment records, allocations, source-row audit records, import issues, and batch metadata.
+- Re-uploading the same daily file after a successful post must classify previously committed rows as Already Imported rather than creating duplicate payments.
+- Daily received-payment reporting must derive collections from committed payment records, not from demonstration constants.
 
 ## Periodic Payment Sample Format
 

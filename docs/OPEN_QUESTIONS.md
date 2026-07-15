@@ -37,3 +37,5 @@
 - Keep the Finance and Registrar portal boundary explicit until an official access matrix is confirmed.
 - The finance import profiles are separate: Legacy Finance Student Master / Fee Setup Import, Periodic Student Payment / Fee Obligation Import, Legacy All Payments / Received Transaction Import, and Legacy Daily Received Payments Import.
 - The current Student Master prototype persists browser-local posted data in IndexedDB only; production will still require a server database and server-side transaction processing.
+- Cumulative daily received-payment uploads are supported as overlapping date-range reports, but Finance review is still required for rows with missing references or zero amounts.
+- The Finance Students page may show diagnostic origin labels so committed Student Master records can be separated from older prototype/demo rows and from records missing a valid batch reference.

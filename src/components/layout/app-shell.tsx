@@ -371,8 +371,10 @@ export function AppShell({ children, title }: AppShellProps) {
     [academicYear, branch],
   );
 
+  const desktopSidebarWidthClass = isSidebarCollapsed ? "lg:pl-28" : "lg:pl-72";
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 lg:flex">
+    <div className="min-h-screen bg-slate-100 text-slate-900">
       <div
         className={`fixed inset-0 z-40 bg-slate-950/60 transition-opacity lg:hidden ${
           isSidebarOpen ? "opacity-100" : "pointer-events-none opacity-0"
@@ -383,9 +385,9 @@ export function AppShell({ children, title }: AppShellProps) {
 
       <aside
         id="dashboard-sidebar"
-        className={`fixed inset-y-0 left-0 z-50 flex transform flex-col border-r border-white/10 bg-gradient-to-b from-slate-950 via-slate-950 to-slate-900 shadow-2xl ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-[100dvh] min-h-screen w-72 transform flex-col overflow-x-hidden overflow-y-auto border-r border-white/10 bg-gradient-to-b from-slate-950 via-slate-950 to-slate-900 shadow-2xl ${
           isSidebarOpen ? "translate-x-0" : "-translate-x-full"
-        } ${hasMounted ? "transition-[transform,width] duration-200 ease-out" : "transition-none"} lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0 ${
+        } ${hasMounted ? "transition-[transform,width] duration-200 ease-out" : "transition-none"} lg:translate-x-0 ${
           isSidebarCollapsed ? "w-72 lg:w-28" : "w-72 lg:w-72"
         }`}
       >
@@ -466,7 +468,7 @@ export function AppShell({ children, title }: AppShellProps) {
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className={`min-h-screen min-w-0 flex-1 bg-slate-100 ${desktopSidebarWidthClass}`}>
         <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-gradient-to-r from-white via-slate-50 to-amber-50/40 text-slate-900 shadow-[0_1px_0_rgba(15,23,42,0.03),0_10px_28px_rgba(15,23,42,0.05)] backdrop-blur">
           <div className="h-1 bg-gradient-to-r from-amber-300 via-amber-500 to-transparent" />
 
@@ -605,7 +607,7 @@ export function AppShell({ children, title }: AppShellProps) {
         </header>
 
         <FinanceShellProvider value={financeShellContextValue}>
-          <main className="flex-1 bg-slate-100 px-4 py-6 text-slate-900 sm:px-6 lg:px-8">
+          <main className="min-h-[calc(100vh-4.5rem)] bg-slate-100 px-4 py-6 text-slate-900 sm:px-6 lg:px-8">
             {children}
           </main>
         </FinanceShellProvider>

@@ -15,6 +15,7 @@ import {
   buildStudentMasterPostingBatchId,
 } from "@/lib/imports/student-master-prototype-store";
 import {
+  loadPrototypeFinanceStudentDetailsFromIndexedDb,
   loadPrototypeStudentMasterExistingStudentIds,
   postPrototypeStudentMasterBatchToIndexedDb,
   usePrototypeStudentMasterStore,
@@ -22,6 +23,12 @@ import {
 import { parseLegacyDailyReceivedPaymentsImport, legacyDailyReceivedPaymentsImportProfileName } from "@/lib/imports/legacy-daily-received-payments-import";
 import { parsePeriodicPaymentImport, getPeriodicPaymentImportTemplateHeaders, periodicPaymentImportProfileName } from "@/lib/imports/periodic-payment-parser";
 import { parseLegacyFinanceStudentMasterFeeSetupImport, studentMasterImportProfileName } from "@/lib/imports/student-master-import";
+import {
+  legacyDailyReceivedPaymentsImportModeName,
+  loadPrototypeDailyReceivedPaymentsHistorySnapshot,
+  postLegacyDailyReceivedPaymentsBatchToIndexedDb,
+  usePrototypeDailyReceivedPaymentsStore,
+} from "@/lib/imports/daily-received-payments-indexeddb";
 import type {
   ImportAuditEvent,
   ImportBatchResult,
@@ -32,6 +39,11 @@ import type {
   PeriodicPaymentWarningCode,
 } from "@/types/imports";
 import type { LegacyDailyReceivedPaymentsImportParseResult } from "@/types/received-transactions";
+import type {
+  LegacyDailyReceivedPaymentsImportHistorySnapshot,
+  LegacyDailyReceivedPaymentsImportKnownStudent,
+  LegacyDailyReceivedPaymentsImportMode,
+} from "@/types/received-transactions";
 import type {
   StudentMasterDuplicateGroup,
   StudentMasterImportParseResult,
@@ -295,11 +307,15 @@ function buildStudentMasterReviewedFieldSelections(
 export function PaymentImportsPage() {
   const { generatedBy, userRole } = useFinanceShell();
   const { store: prototypeStudentMasterRuntime } = usePrototypeStudentMasterStore();
+  const { store: prototypeDailyReceivedPaymentsRuntime } = usePrototypeDailyReceivedPaymentsStore();
   const [fileInfo, setFileInfo] = useState<ImportFileInfo | null>(null);
   const [pendingFileInfo, setPendingFileInfo] = useState<PendingFileInfo | null>(null);
   const [rows, setRows] = useState<PeriodicPaymentImportRow[]>([]);
   const [studentMasterResult, setStudentMasterResult] = useState<StudentMasterImportParseResult | null>(null);
   const [dailyResult, setDailyResult] = useState<LegacyDailyReceivedPaymentsImportParseResult | null>(null);
+  const [dailyHistorySnapshot, setDailyHistorySnapshot] = useState<LegacyDailyReceivedPaymentsImportHistorySnapshot | null>(null);
+  const [postedStudentLookup, setPostedStudentLookup] = useState<LegacyDailyReceivedPaymentsImportKnownStudent[]>([]);
+  const [dailyImportMode, setDailyImportMode] = useState<LegacyDailyReceivedPaymentsImportMode>(legacyDailyReceivedPaymentsImportModeName);
   const [parserWarnings, setParserWarnings] = useState<string[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [previewFilter, setPreviewFilter] = useState<ImportPreviewFilter>("All");
@@ -383,6 +399,56 @@ export function PaymentImportsPage() {
       cancelled = true;
     };
   }, [prototypeStudentMasterRuntime.lastUpdatedVersion]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void loadPrototypeFinanceStudentDetailsFromIndexedDb()
+      .then((students) => {
+        if (cancelled) {
+          return;
+        }
+
+        setPostedStudentLookup(
+          students.map((student) => ({
+            fullName: student.fullName,
+            sourceKind: student.recordStatus === "Posted" ? "Committed Student Master" : "Prototype Demo Data",
+            studentId: student.normalizedStudentId || student.canonicalStudentId || student.id,
+          })),
+        );
+      })
+      .catch((error) => {
+        console.warn("Unable to load committed Finance students from IndexedDB.", error);
+        if (!cancelled) {
+          setPostedStudentLookup([]);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [prototypeStudentMasterRuntime.lastUpdatedVersion]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void loadPrototypeDailyReceivedPaymentsHistorySnapshot()
+      .then((snapshot) => {
+        if (!cancelled) {
+          setDailyHistorySnapshot(snapshot);
+        }
+      })
+      .catch((error) => {
+        console.warn("Unable to load the daily received-payments history snapshot from IndexedDB.", error);
+        if (!cancelled) {
+          setDailyHistorySnapshot(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [prototypeDailyReceivedPaymentsRuntime.lastUpdatedVersion]);
 
   const currentBatch = useMemo<ImportBatchResult | null>(() => {
     if (!fileInfo || !currentBatchId) {
@@ -640,7 +706,11 @@ export function PaymentImportsPage() {
         return formatWorkflowStatus("Validate", "Import blocked");
       }
 
-      if (dailyResult.summary.warningRows > 0 || dailyResult.summary.reviewRequiredTotal > 0) {
+      if (
+        dailyResult.summary.warningRows > 0 ||
+        dailyResult.summary.reviewRequiredRows > 0 ||
+        dailyResult.summary.reviewRequiredTotal > 0
+      ) {
         return formatWorkflowStatus("Review", "Review required");
       }
 
@@ -770,23 +840,18 @@ export function PaymentImportsPage() {
   }
 
   const knownStudentsForDailyImport = useMemo(() => {
-    const knownStudents = new Map<string, string>();
+    const knownStudents: LegacyDailyReceivedPaymentsImportKnownStudent[] = financeStudentRecords.map((student) => ({
+      fullName: `${student.firstName} ${student.middleName} ${student.lastName}`.replace(/\s+/g, " ").trim(),
+      sourceKind: "Prototype Demo Data",
+      studentId: student.id,
+    }));
 
-    for (const student of financeStudentRecords) {
-      knownStudents.set(
-        student.id,
-        `${student.firstName} ${student.middleName} ${student.lastName}`.replace(/\s+/g, " ").trim(),
-      );
+    for (const student of postedStudentLookup) {
+      knownStudents.push(student);
     }
 
-    for (const row of studentMasterResult?.rows ?? []) {
-      if (row.normalized.studentId) {
-        knownStudents.set(row.normalized.studentId, row.normalized.fullName || row.nameSplit.proposedDisplayName || row.raw.fullName);
-      }
-    }
-
-    return Array.from(knownStudents, ([studentId, fullName]) => ({ studentId, fullName }));
-  }, [studentMasterResult]);
+    return knownStudents;
+  }, [postedStudentLookup]);
 
   function resetState() {
     setFileInfo(null);
@@ -794,6 +859,7 @@ export function PaymentImportsPage() {
     setRows([]);
     setStudentMasterResult(null);
     setDailyResult(null);
+    setDailyImportMode(legacyDailyReceivedPaymentsImportModeName);
     setParserWarnings([]);
     setWarningsAcknowledged(false);
     setWarningsReviewed(false);
@@ -861,6 +927,7 @@ export function PaymentImportsPage() {
       },
     });
     setDailyResult(null);
+    setDailyImportMode(legacyDailyReceivedPaymentsImportModeName);
     setStudentMasterWarningsAcknowledged(false);
     setStudentMasterDuplicateHandlingAcknowledged(false);
     setStudentMasterPostingNotice("");
@@ -894,8 +961,10 @@ export function PaymentImportsPage() {
         return;
       }
 
+      const seedHistory = dailyHistorySnapshot ?? await loadPrototypeDailyReceivedPaymentsHistorySnapshot().catch(() => null);
       const dailyParsed = await parseLegacyDailyReceivedPaymentsImport(file, {
         knownStudents: knownStudentsForDailyImport,
+        seedHistory,
       });
 
       if (dailyParsed.fileInfo.importProfile === legacyDailyReceivedPaymentsImportProfileName) {
@@ -1060,6 +1129,35 @@ export function PaymentImportsPage() {
 
     setSubmittedBatch(submission);
     setAuditEvent(event);
+  }
+
+  async function handlePostDailyReceivedPaymentsBatch() {
+    if (!dailyResult || prototypeDailyReceivedPaymentsRuntime.posting) {
+      return;
+    }
+
+    if (dailyResult.summary.errorRows > 0 || dailyResult.summary.referenceConflictRows > 0) {
+      return;
+    }
+
+    const batchId = buildImportBatchId();
+    const importedAt = formatImportReportDateTime(new Date());
+
+    try {
+      await postLegacyDailyReceivedPaymentsBatchToIndexedDb({
+        approvalAuthority: "CEO",
+        batchId,
+        fileChecksum: dailyResult.fileInfo.checksum,
+        fileName: dailyResult.fileInfo.fileName,
+        generatedBy,
+        importMode: dailyImportMode,
+        importedAt,
+        parseResult: dailyResult,
+        sourceFileName: dailyResult.fileInfo.fileName,
+      });
+    } catch (error) {
+      void error;
+    }
   }
 
   async function handlePostStudentMaster() {
@@ -1954,14 +2052,13 @@ export function PaymentImportsPage() {
             </>
           ) : isDailyImport && dailyResult ? (
             <>
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="status" aria-live="polite">
-                <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
-                  <p className="font-semibold">{workflowState.status}</p>
-                  <p className="text-amber-800">The daily received-payments workbook was recognized and normalized for workflow processing.</p>
-                </div>
-              </div>
-
-              <DailyReceivedPaymentsSection result={dailyResult} />
+              <DailyReceivedPaymentsSection
+                key={dailyResult.fileInfo.checksum}
+                onPostBatch={handlePostDailyReceivedPaymentsBatch}
+                onRemoveFile={resetState}
+                posting={prototypeDailyReceivedPaymentsRuntime.posting}
+                result={dailyResult}
+              />
             </>
           ) : null}
         </>
