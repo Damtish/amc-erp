@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { DailyReceivedPaymentsSection } from "@/components/imports/daily-received-payments-section";
+import { DailyReceivedPaymentsSection, type DailyIssueResolution } from "@/components/imports/daily-received-payments-section";
 import { useFinanceShell } from "@/components/layout/finance-shell-context";
 import { financeStudentRecords } from "@/lib/demo-data";
 import { FileUpload } from "@/components/imports/file-upload";
@@ -1131,20 +1131,20 @@ export function PaymentImportsPage() {
     setAuditEvent(event);
   }
 
-  async function handlePostDailyReceivedPaymentsBatch() {
+  async function handlePostDailyReceivedPaymentsBatch(issueResolutions: DailyIssueResolution[]) {
     if (!dailyResult || prototypeDailyReceivedPaymentsRuntime.posting) {
-      return;
+      throw new Error("The batch is already posting.");
     }
 
     if (dailyResult.summary.errorRows > 0 || dailyResult.summary.referenceConflictRows > 0) {
-      return;
+      throw new Error("The batch still contains blocking rows.");
     }
 
     const batchId = buildImportBatchId();
     const importedAt = formatImportReportDateTime(new Date());
 
     try {
-      await postLegacyDailyReceivedPaymentsBatchToIndexedDb({
+      return await postLegacyDailyReceivedPaymentsBatchToIndexedDb({
         approvalAuthority: "CEO",
         batchId,
         fileChecksum: dailyResult.fileInfo.checksum,
@@ -1152,11 +1152,12 @@ export function PaymentImportsPage() {
         generatedBy,
         importMode: dailyImportMode,
         importedAt,
+        issueResolutions,
         parseResult: dailyResult,
         sourceFileName: dailyResult.fileInfo.fileName,
       });
     } catch (error) {
-      void error;
+      throw error instanceof Error ? error : new Error("Payments could not be posted. No payment records were saved.");
     }
   }
 

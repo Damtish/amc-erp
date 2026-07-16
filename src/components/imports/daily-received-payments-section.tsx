@@ -2,11 +2,14 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { useFinanceShell } from "@/components/layout/finance-shell-context";
+import { usePrototypeDailyReceivedPaymentsStore } from "@/lib/imports/daily-received-payments-indexeddb";
 import { formatBirr, formatCount } from "@/lib/format";
 import type {
   LegacyDailyReceivedPaymentsImportParseResult,
   LegacyDailyReceivedPaymentsImportRow,
   LegacyDailyReceivedPaymentsImportStatus,
+  LegacyDailyReceivedPaymentBatchOutcome,
 } from "@/types/received-transactions";
 
 const reviewRequiredClassification = "Zero Amount \u2013 Review Required";
@@ -27,7 +30,7 @@ type DailyRowReviewTarget = {
   rowKey: string;
 };
 
-type DailyIssueResolution = {
+export type DailyIssueResolution = {
   action: "Excluded from payment posting" | "Corrected amount";
   correctedAmount: number | null;
   originalAmount: number | null;
@@ -48,7 +51,7 @@ type DailyReviewState = "Reviewed" | "Needs Review" | "Deferred";
 type StatusTone = "emerald" | "amber" | "rose" | "sky" | "slate";
 
 type DailyReceivedPaymentsSectionProps = {
-  onPostBatch: () => void;
+  onPostBatch: (issueResolutions: DailyIssueResolution[]) => Promise<LegacyDailyReceivedPaymentBatchOutcome>;
   onRemoveFile: () => void;
   posting: boolean;
   result: LegacyDailyReceivedPaymentsImportParseResult;
@@ -299,6 +302,8 @@ export function DailyReceivedPaymentsSection({
   result,
 }: DailyReceivedPaymentsSectionProps) {
   const { summary } = result;
+  const { generatedBy, userRole } = useFinanceShell();
+  const { store: dailyStore } = usePrototypeDailyReceivedPaymentsStore();
   const workflowStage = getWorkflowStage(summary);
   const [selectedFilter, setSelectedFilter] = useState<DailyRowFilter>("All");
   const [rowsPerPage, setRowsPerPage] = useState(25);
@@ -316,6 +321,10 @@ export function DailyReceivedPaymentsSection({
     correctedAmount: "",
     reason: "",
   });
+  const [postConfirmOpen, setPostConfirmOpen] = useState(false);
+  const [postError, setPostError] = useState("");
+  const [postOutcome, setPostOutcome] = useState<LegacyDailyReceivedPaymentBatchOutcome | null>(null);
+  const [isSubmittingPost, setIsSubmittingPost] = useState(false);
   const [reviewStates, setReviewStates] = useState<Record<string, DailyReviewState>>({});
   const rowDetailsSectionRef = useRef<HTMLElement | null>(null);
   const issueModalRef = useRef<HTMLDivElement | null>(null);
@@ -442,6 +451,35 @@ export function DailyReceivedPaymentsSection({
 
   function closeIssueModal() {
     setIssueModalOpen(false);
+  }
+
+  function requestPostPayments() {
+    if (isBlocked || isSubmittingPost || posting || dailyStore.posting) {
+      return;
+    }
+
+    setPostError("");
+    setPostConfirmOpen(true);
+  }
+
+  async function confirmAndPostPayments() {
+    if (isBlocked || isSubmittingPost || posting || dailyStore.posting) {
+      return;
+    }
+
+    setIsSubmittingPost(true);
+    setPostError("");
+
+    try {
+      const outcome = await onPostBatch(issueAuditTrail);
+      setPostOutcome(outcome);
+      setPostConfirmOpen(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Payments could not be posted. No payment records were saved.";
+      setPostError(message);
+    } finally {
+      setIsSubmittingPost(false);
+    }
   }
 
   function recordIssueResolution(action: DailyIssueResolution["action"], row: LegacyDailyReceivedPaymentsImportRow) {
@@ -620,11 +658,11 @@ export function DailyReceivedPaymentsSection({
 
             <button
               type="button"
-              onClick={onPostBatch}
-              disabled={posting || isBlocked}
+              onClick={requestPostPayments}
+              disabled={isSubmittingPost || posting || dailyStore.posting || isBlocked}
               className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
             >
-              {posting ? "Posting..." : "Post Payments"}
+              {isSubmittingPost || posting || dailyStore.posting ? "Posting..." : "Post Payments"}
             </button>
           </div>
         </div>
@@ -633,7 +671,85 @@ export function DailyReceivedPaymentsSection({
             {issueResolutionNotice}
           </p>
         ) : null}
+        {postError ? (
+          <p className="mt-2 text-sm font-medium text-rose-700" aria-live="assertive">
+            {postError}
+          </p>
+        ) : null}
+      {postOutcome ? (
+          <p className="mt-2 text-sm font-medium text-emerald-700" aria-live="polite">
+            Payments posted successfully. {formatCount(postOutcome.createdCount)} transactions created.
+          </p>
+        ) : null}
       </section>
+
+      {postConfirmOpen ? (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/70 p-4"
+          role="presentation"
+          onClick={() => setPostConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-[1.75rem] border border-slate-200 bg-white p-5 shadow-2xl outline-none"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Post payments?"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">Post payments?</p>
+                <h3 className="mt-2 text-2xl font-semibold text-slate-950">
+                  Post {formatCount(readyToPostTransactionCount)} payment transactions totaling {formatBirr(readyToPostAmount)}?
+                </h3>
+                <p className="mt-2 text-sm text-slate-600">
+                  Transactions: {formatCount(readyToPostTransactionCount)} · Amount: {formatBirr(readyToPostAmount)} · Excluded rows:{" "}
+                  {formatCount(issueAuditTrail.filter((entry) => entry.action === "Excluded from payment posting").length)} · Batch date range:{" "}
+                  {summary.paymentDateRangeStart || "-"} to {summary.paymentDateRangeEnd || "-"} · Finance user: {generatedBy || userRole}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPostConfirmOpen(false)}
+                className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+              >
+                Cancel
+              </button>
+            </div>
+
+            {dailyStore.posting ? (
+              <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+                <p className="font-semibold text-slate-950">{dailyStore.postingStep || "Preparing payment records"}</p>
+                <p className="mt-1">
+                  {dailyStore.postingStep === "Posting complete"
+                    ? "Posting complete"
+                    : `${dailyStore.postingStep || "Preparing payment records"}: ${formatCount(dailyStore.postingProcessed)} of ${formatCount(dailyStore.postingTotal || readyToPostTransactionCount)}`}
+                </p>
+              </div>
+            ) : null}
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPostConfirmOpen(false)}
+                className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void confirmAndPostPayments();
+                }}
+                disabled={isSubmittingPost || posting || dailyStore.posting}
+                className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+              >
+                {isSubmittingPost || posting || dailyStore.posting ? "Posting..." : "Confirm and Post"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <details
         open={advancedDetailsOpen}
@@ -957,11 +1073,11 @@ export function DailyReceivedPaymentsSection({
 
             <button
               type="button"
-              onClick={onPostBatch}
-              disabled={posting || isBlocked}
+              onClick={requestPostPayments}
+              disabled={isSubmittingPost || posting || dailyStore.posting || isBlocked}
               className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
             >
-              {posting ? "Posting..." : "Post Daily Received Payments"}
+              {isSubmittingPost || posting || dailyStore.posting ? "Posting..." : "Post Daily Received Payments"}
             </button>
           </div>
         </div>

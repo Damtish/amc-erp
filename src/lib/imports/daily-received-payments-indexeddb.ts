@@ -38,6 +38,22 @@ type DailyReceivedPaymentsRuntimeState = {
 
 type PaymentHistoryRow = LegacyDailyReceivedPaymentRecord;
 
+type DailyReceivedPaymentsIssueResolutionRecord = {
+  action: "Excluded from payment posting" | "Corrected amount";
+  correctedAmount: number | null;
+  originalAmount: number | null;
+  reason: string;
+  reviewer: string;
+  resolvedAt: string;
+  rowKey: string;
+  sourceRowNumber: number;
+  studentId: string;
+  studentName: string;
+  transactionReference: string;
+  merchantReference: string;
+  paymentDate: string;
+};
+
 type DailyHistorySnapshotEntry = {
   batchKeys: string[];
   fingerprintKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
@@ -312,6 +328,7 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
     approvalAuthority: "President" | "Vice President" | "CEO";
     generatedBy: string;
     sourceFileName: string;
+    issueResolutions?: DailyReceivedPaymentsIssueResolutionRecord[];
   },
   options?: {
     onProgress?: (state: {
@@ -322,13 +339,30 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
   },
 ) {
   const db = await openDailyReceivedPaymentsDatabase();
-  const reviewBlockingRows =
-    input.parseResult.summary.errorRows > 0 ||
-    input.parseResult.summary.referenceConflictRows > 0 ||
-    input.parseResult.summary.reviewRequiredRows > 0;
+  const issueResolutionRows = new Map(
+    (input.issueResolutions ?? []).map((resolution) => [resolution.rowKey, resolution] as const),
+  );
+  const unresolvedBlockingRows = input.parseResult.rows.filter((row) => {
+    if (!(
+      row.validationResult === "Error" ||
+      row.classification === "Reference Conflict" ||
+      row.classification === "Unmatched Student" ||
+      row.classification === "Zero Amount – Review Required" ||
+      row.classification === "Review Required"
+    )) {
+      return false;
+    }
 
-  if (reviewBlockingRows) {
+    return !issueResolutionRows.has(`${row.sourceRowNumber}-${row.duplicateKey}`);
+  });
+
+  if (unresolvedBlockingRows.length > 0) {
     throw new Error("The batch contains rows that require Finance review before posting.");
+  }
+
+  const { batches: existingBatches } = await loadPaymentStoreValues(db);
+  if (existingBatches.some((batch) => batch.fileChecksum === input.fileChecksum && batch.postingStatus === "Posted")) {
+    throw new Error("This payment report has already been posted.");
   }
 
   const recordsToPost = input.parseResult.rows.filter((row) => row.classification === "New Transaction");
@@ -379,6 +413,19 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
 
     const paymentRecords: LegacyDailyReceivedPaymentRecord[] = [];
 
+    for (const resolution of input.issueResolutions ?? []) {
+      await requestToPromise(issueStore.add({
+        batchId: input.batchId,
+        issueId: `${input.batchId}:${resolution.sourceRowNumber}:resolution`,
+        issueType: resolution.action,
+        message: `${resolution.action}. ${resolution.reason}`,
+        normalizedStudentId: resolution.studentId,
+        resolutionStatus: "Resolved",
+        sourceRow: resolution.sourceRowNumber,
+        severity: "warning",
+      }));
+    }
+
     for (const row of input.parseResult.rows) {
       const issueBase = {
         batchId: input.batchId,
@@ -397,7 +444,7 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
         }));
       }
 
-      if (row.validationResult === "Error") {
+      if (row.validationResult === "Error" && !issueResolutionRows.has(`${row.sourceRowNumber}-${row.duplicateKey}`)) {
         await requestToPromise(issueStore.add({
           ...issueBase,
           issueId: `${input.batchId}:${row.sourceRowNumber}:validation`,
@@ -539,7 +586,7 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
 
     await transactionDone(transaction);
 
-  const { batches, payments } = await loadPaymentStoreValues(db);
+    const { batches, payments } = await loadPaymentStoreValues(db);
   const verificationSnapshot = buildHistorySnapshotFromPayments(payments);
     seedLegacyDailyReceivedPaymentsImportHistory(verificationSnapshot);
 
