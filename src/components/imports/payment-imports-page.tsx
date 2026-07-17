@@ -2,7 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { DailyReceivedPaymentsSection, type DailyIssueResolution } from "@/components/imports/daily-received-payments-section";
+import {
+  DailyReceivedPaymentsSection,
+  buildDailyPostingReadiness,
+  type DailyIssueResolution,
+} from "@/components/imports/daily-received-payments-section";
 import { useFinanceShell } from "@/components/layout/finance-shell-context";
 import { financeStudentRecords } from "@/lib/demo-data";
 import { FileUpload } from "@/components/imports/file-upload";
@@ -25,10 +29,12 @@ import { parsePeriodicPaymentImport, getPeriodicPaymentImportTemplateHeaders, pe
 import { parseLegacyFinanceStudentMasterFeeSetupImport, studentMasterImportProfileName } from "@/lib/imports/student-master-import";
 import {
   legacyDailyReceivedPaymentsImportModeName,
+  loadLegacyDailyReceivedPaymentsBatchesFromIndexedDb,
   loadPrototypeDailyReceivedPaymentsHistorySnapshot,
   postLegacyDailyReceivedPaymentsBatchToIndexedDb,
   usePrototypeDailyReceivedPaymentsStore,
 } from "@/lib/imports/daily-received-payments-indexeddb";
+import { detectCsvDelimiter, detectCsvEncoding } from "@/lib/imports/csv-utils";
 import type {
   ImportAuditEvent,
   ImportBatchResult,
@@ -39,11 +45,8 @@ import type {
   PeriodicPaymentWarningCode,
 } from "@/types/imports";
 import type { LegacyDailyReceivedPaymentsImportParseResult } from "@/types/received-transactions";
-import type {
-  LegacyDailyReceivedPaymentsImportHistorySnapshot,
-  LegacyDailyReceivedPaymentsImportKnownStudent,
-  LegacyDailyReceivedPaymentsImportMode,
-} from "@/types/received-transactions";
+import type { LegacyDailyReceivedPaymentBatchRecord } from "@/types/received-transactions";
+import type { LegacyDailyReceivedPaymentsImportKnownStudent, LegacyDailyReceivedPaymentsImportMode } from "@/types/received-transactions";
 import type {
   StudentMasterDuplicateGroup,
   StudentMasterImportParseResult,
@@ -56,6 +59,8 @@ type PendingFileInfo = {
   fileName: string;
   fileSize: number;
 };
+
+type ImportProfileHint = "daily" | "periodic" | "student-master" | null;
 
 function downloadBlob(blob: Blob, fileName: string) {
   const url = URL.createObjectURL(blob);
@@ -86,6 +91,59 @@ type WorkflowStep = "Upload" | "Validate" | "Review" | "Reconcile" | "Submit";
 
 function formatWorkflowStatus(step: WorkflowStep, status: string) {
   return { step, status };
+}
+
+function createUploadStageLogger(fileName: string) {
+  const startedAt = performance.now();
+
+  return {
+    log(stage: string, startedAtMs: number) {
+      const duration = performance.now() - startedAtMs;
+      console.info(`[Upload Timing] ${fileName} - ${stage}: ${duration.toFixed(1)}ms`);
+      return duration;
+    },
+    logTotal(stage: string) {
+      const duration = performance.now() - startedAt;
+      console.info(`[Upload Timing] ${fileName} - ${stage}: ${duration.toFixed(1)}ms`);
+      return duration;
+    },
+  };
+}
+
+function normalizeUploadHeaderKey(value: string) {
+  return value.trim().replace(/^["']|["']$/g, "").toLowerCase().replace(/\s+/g, " ");
+}
+
+async function detectCsvImportProfileHint(file: File): Promise<ImportProfileHint> {
+  const buffer = await file.slice(0, 4096).arrayBuffer();
+  const encoding = detectCsvEncoding(buffer);
+  const sampleText = new TextDecoder(encoding).decode(buffer).replace(/^\uFEFF/, "");
+  const delimiter = detectCsvDelimiter(sampleText);
+  const firstLine = sampleText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+
+  if (!firstLine) {
+    return null;
+  }
+
+  const headerSet = new Set(firstLine.split(delimiter).map(normalizeUploadHeaderKey));
+  const hasAllHeaders = (headers: string[]) => headers.every((header) => headerSet.has(normalizeUploadHeaderKey(header)));
+
+  if (hasAllHeaders(["name", "phone", "paymentStatus", "studentId", "Bills", "grade", "reference", "merchantReference", "totalAmount", "registeredOn", "paidOn"])) {
+    return "daily";
+  }
+
+  if (hasAllHeaders(["#", "Student", "Grade", "Student Id", "Phone", "Payment Period", "Amount", "Student Category", "Status", "Date"])) {
+    return "periodic";
+  }
+
+  if (hasAllHeaders(["Name", "Phone", "Student Id", "Grade", "Branch", "Student Category"])) {
+    return "student-master";
+  }
+
+  return null;
 }
 
 function RowDetailValue({
@@ -313,7 +371,12 @@ export function PaymentImportsPage() {
   const [rows, setRows] = useState<PeriodicPaymentImportRow[]>([]);
   const [studentMasterResult, setStudentMasterResult] = useState<StudentMasterImportParseResult | null>(null);
   const [dailyResult, setDailyResult] = useState<LegacyDailyReceivedPaymentsImportParseResult | null>(null);
-  const [dailyHistorySnapshot, setDailyHistorySnapshot] = useState<LegacyDailyReceivedPaymentsImportHistorySnapshot | null>(null);
+  const [dailyPostedBatches, setDailyPostedBatches] = useState<LegacyDailyReceivedPaymentBatchRecord[]>([]);
+  const [duplicateDailyImportNotice, setDuplicateDailyImportNotice] = useState<{
+    batchId: string;
+    fileName: string;
+    postedAt: string;
+  } | null>(null);
   const [postedStudentLookup, setPostedStudentLookup] = useState<LegacyDailyReceivedPaymentsImportKnownStudent[]>([]);
   const [dailyImportMode, setDailyImportMode] = useState<LegacyDailyReceivedPaymentsImportMode>(legacyDailyReceivedPaymentsImportModeName);
   const [parserWarnings, setParserWarnings] = useState<string[]>([]);
@@ -432,16 +495,16 @@ export function PaymentImportsPage() {
   useEffect(() => {
     let cancelled = false;
 
-    void loadPrototypeDailyReceivedPaymentsHistorySnapshot()
-      .then((snapshot) => {
+    void loadLegacyDailyReceivedPaymentsBatchesFromIndexedDb()
+      .then((batches) => {
         if (!cancelled) {
-          setDailyHistorySnapshot(snapshot);
+          setDailyPostedBatches(batches);
         }
       })
       .catch((error) => {
-        console.warn("Unable to load the daily received-payments history snapshot from IndexedDB.", error);
+        console.warn("Unable to load posted daily payment batches from IndexedDB.", error);
         if (!cancelled) {
-          setDailyHistorySnapshot(null);
+          setDailyPostedBatches([]);
         }
       });
 
@@ -859,6 +922,7 @@ export function PaymentImportsPage() {
     setRows([]);
     setStudentMasterResult(null);
     setDailyResult(null);
+    setDuplicateDailyImportNotice(null);
     setDailyImportMode(legacyDailyReceivedPaymentsImportModeName);
     setParserWarnings([]);
     setWarningsAcknowledged(false);
@@ -898,6 +962,7 @@ export function PaymentImportsPage() {
 
   async function handleFileSelected(file: File) {
     const selectedAt = new Date();
+    const uploadTiming = createUploadStageLogger(file.name);
     setPendingFileInfo({ fileName: file.name, fileSize: file.size });
     setIsProcessing(true);
     setSubmittedBatch(null);
@@ -932,61 +997,122 @@ export function PaymentImportsPage() {
     setStudentMasterDuplicateHandlingAcknowledged(false);
     setStudentMasterPostingNotice("");
     setStudentMasterPostingSummary(null);
+    setDuplicateDailyImportNotice(null);
 
     try {
-      const parsed = await parsePeriodicPaymentImport(file);
-      if (parsed.fileInfo.importProfile === periodicPaymentImportProfileName) {
-        const nextBatchId = buildImportBatchId();
-        setCurrentBatchId(nextBatchId);
-        setFileInfo({
-          ...parsed.fileInfo,
-          uploadTimestamp: selectedAt.toISOString(),
-        });
-        setRows(parsed.rows);
-        setParserWarnings(parsed.warnings);
-        return;
-      }
+      const csvProfileHint = (await detectCsvImportProfileHint(file).catch(() => null)) as ImportProfileHint;
+      const parserOrder: Array<"daily" | "periodic" | "student-master"> =
+        csvProfileHint === "daily"
+          ? ["daily", "periodic", "student-master"]
+          : csvProfileHint === "periodic"
+            ? ["periodic", "student-master", "daily"]
+            : csvProfileHint === "student-master"
+              ? ["student-master", "daily", "periodic"]
+              : ["daily", "periodic", "student-master"];
 
-      const studentMasterParsed = await parseLegacyFinanceStudentMasterFeeSetupImport(file);
+      for (const parserType of parserOrder) {
+        if (parserType === "daily") {
+          const historicalSnapshotStart = performance.now();
+          const seedHistory = await loadPrototypeDailyReceivedPaymentsHistorySnapshot().catch(() => null);
+          uploadTiming.log("Historical snapshot load", historicalSnapshotStart);
 
-      if (studentMasterParsed.fileInfo.importProfile === studentMasterImportProfileName) {
-        setCurrentBatchId("");
-        setFileInfo({
-          ...studentMasterParsed.fileInfo,
-          uploadTimestamp: selectedAt.toISOString(),
-        });
-        setRows([]);
-        setStudentMasterResult(studentMasterParsed);
-        setParserWarnings(studentMasterParsed.warnings);
-        return;
-      }
+          const parseStart = performance.now();
+          const dailyParsed = await parseLegacyDailyReceivedPaymentsImport(file, {
+            knownStudents: knownStudentsForDailyImport,
+            seedHistory,
+          });
+          uploadTiming.log("CSV parse", parseStart);
 
-      const seedHistory = dailyHistorySnapshot ?? await loadPrototypeDailyReceivedPaymentsHistorySnapshot().catch(() => null);
-      const dailyParsed = await parseLegacyDailyReceivedPaymentsImport(file, {
-        knownStudents: knownStudentsForDailyImport,
-        seedHistory,
-      });
+          if (dailyParsed.fileInfo.importProfile === legacyDailyReceivedPaymentsImportProfileName) {
+            const duplicateBatch =
+              dailyPostedBatches.find(
+                (batch) => batch.fileChecksum === dailyParsed.fileInfo.checksum && batch.postingStatus === "Posted",
+              ) ??
+              (prototypeDailyReceivedPaymentsRuntime.currentBatchSummary?.fileChecksum === dailyParsed.fileInfo.checksum &&
+              prototypeDailyReceivedPaymentsRuntime.currentBatchSummary.postingStatus === "Posted"
+                ? prototypeDailyReceivedPaymentsRuntime.currentBatchSummary
+                : null);
 
-      if (dailyParsed.fileInfo.importProfile === legacyDailyReceivedPaymentsImportProfileName) {
-        setCurrentBatchId("");
-        setFileInfo({
-          ...dailyParsed.fileInfo,
-          uploadTimestamp: selectedAt.toISOString(),
-        });
-        setRows([]);
-        setDailyResult(dailyParsed);
-        setParserWarnings(dailyParsed.warnings);
-        return;
+            setCurrentBatchId("");
+            setFileInfo({
+              ...dailyParsed.fileInfo,
+              uploadTimestamp: selectedAt.toISOString(),
+            });
+            setRows([]);
+            if (duplicateBatch) {
+              setDailyResult(null);
+              setParserWarnings([]);
+              setDuplicateDailyImportNotice({
+                batchId: duplicateBatch.batchId,
+                fileName: duplicateBatch.fileName,
+                postedAt: formatImportReportDateTime(new Date(duplicateBatch.importedAt)),
+              });
+            } else {
+              setDailyResult(dailyParsed);
+              setParserWarnings(dailyParsed.warnings);
+            }
+
+            const uiUpdateStart = performance.now();
+            await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+            uploadTiming.log("UI update", uiUpdateStart);
+            return;
+          }
+
+          continue;
+        }
+
+        if (parserType === "periodic") {
+          const parseStart = performance.now();
+          const parsed = await parsePeriodicPaymentImport(file);
+          uploadTiming.log("CSV parse", parseStart);
+
+          if (parsed.fileInfo.importProfile === periodicPaymentImportProfileName) {
+            const nextBatchId = buildImportBatchId();
+            setCurrentBatchId(nextBatchId);
+            setFileInfo({
+              ...parsed.fileInfo,
+              uploadTimestamp: selectedAt.toISOString(),
+            });
+            setRows(parsed.rows);
+            setParserWarnings(parsed.warnings);
+            const uiUpdateStart = performance.now();
+            await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+            uploadTiming.log("UI update", uiUpdateStart);
+            return;
+          }
+
+          continue;
+        }
+
+        const parseStart = performance.now();
+        const studentMasterParsed = await parseLegacyFinanceStudentMasterFeeSetupImport(file);
+        uploadTiming.log("CSV parse", parseStart);
+
+        if (studentMasterParsed.fileInfo.importProfile === studentMasterImportProfileName) {
+          setCurrentBatchId("");
+          setFileInfo({
+            ...studentMasterParsed.fileInfo,
+            uploadTimestamp: selectedAt.toISOString(),
+          });
+          setRows([]);
+          setStudentMasterResult(studentMasterParsed);
+          setParserWarnings(studentMasterParsed.warnings);
+          const uiUpdateStart = performance.now();
+          await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+          uploadTiming.log("UI update", uiUpdateStart);
+          return;
+        }
       }
 
       setCurrentBatchId("");
-      setFileInfo({
-        ...dailyParsed.fileInfo,
-        uploadTimestamp: selectedAt.toISOString(),
-      });
+      setFileInfo(null);
       setRows([]);
       setDailyResult(null);
-      setParserWarnings(dailyParsed.warnings);
+      setStudentMasterResult(null);
+      setParserWarnings(["The source file could not be matched to a supported import profile."]);
+      const uiUpdateStart = performance.now();
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      uploadTiming.log("UI update", uiUpdateStart);
     } catch {
       setFileInfo(null);
       setRows([]);
@@ -1136,8 +1262,9 @@ export function PaymentImportsPage() {
       throw new Error("The batch is already posting.");
     }
 
-    if (dailyResult.summary.errorRows > 0 || dailyResult.summary.referenceConflictRows > 0) {
-      throw new Error("The batch still contains blocking rows.");
+    const postingReadiness = buildDailyPostingReadiness(dailyResult.rows, issueResolutions, dailyResult.summary);
+    if (!postingReadiness.ready) {
+      throw new Error(postingReadiness.blockingReasons[0] ?? "The batch still contains blocking rows.");
     }
 
     const batchId = buildImportBatchId();
@@ -2061,6 +2188,89 @@ export function PaymentImportsPage() {
                 result={dailyResult}
               />
             </>
+          ) : isDailyImport && duplicateDailyImportNotice ? (
+            <section
+              className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm"
+              aria-label="Existing posted payment batch"
+            >
+              <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+                <div className="max-w-3xl">
+                  <p className="text-xs font-semibold uppercase tracking-[0.32em] text-emerald-700">Posted Payment History</p>
+                  <h3 className="mt-2 text-2xl font-semibold text-slate-950">This payment report has already been imported.</h3>
+                  <p className="mt-2 text-sm text-slate-600">
+                    Batch {duplicateDailyImportNotice.batchId} was posted on {duplicateDailyImportNotice.postedAt} from{" "}
+                    {duplicateDailyImportNotice.fileName}. Use the posted batch history below to review the committed records.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => document.getElementById("daily-payment-history")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                  className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                >
+                  View Existing Batch
+                </button>
+              </div>
+            </section>
+          ) : null}
+          {dailyPostedBatches.length ? (
+            <section
+              id="daily-payment-history"
+              className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm"
+              aria-labelledby="daily-payment-history-heading"
+            >
+              <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">Payment History</p>
+                  <h3 id="daily-payment-history-heading" className="mt-2 text-xl font-semibold text-slate-950">
+                    Posted Payments
+                  </h3>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm font-semibold text-slate-700">
+                  {formatCount(dailyPostedBatches.length)} batch{dailyPostedBatches.length === 1 ? "" : "es"} posted
+                </div>
+              </div>
+
+              <div className="mt-5 grid gap-3">
+                {dailyPostedBatches.slice(0, 6).map((batch) => (
+                  <article key={batch.batchId} className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                    <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Batch ID</p>
+                        <p className="mt-1 break-all font-semibold text-slate-950">{batch.batchId}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Source File</p>
+                        <p className="mt-1 font-semibold text-slate-950">{batch.fileName}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Posted By</p>
+                        <p className="mt-1 font-semibold text-slate-950">{batch.generatedBy}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Posted Time</p>
+                        <p className="mt-1 font-semibold text-slate-950">{formatImportReportDateTime(new Date(batch.importedAt))}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Transaction Count</p>
+                        <p className="mt-1 font-semibold text-slate-950">{formatCount(batch.paymentCount)}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Amount</p>
+                        <p className="mt-1 font-semibold text-slate-950">{formatBirr(batch.totalAmount)}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Status</p>
+                        <p className="mt-1 font-semibold text-emerald-700">{batch.postingStatus}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Imported At</p>
+                        <p className="mt-1 font-semibold text-slate-950">{formatImportReportDateTime(new Date(batch.importedAt))}</p>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
           ) : null}
         </>
       ) : null}

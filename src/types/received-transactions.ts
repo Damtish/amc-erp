@@ -3,6 +3,8 @@ import type { ImportFileInfo, ImportHeaderMapping } from "@/types/imports";
 export type LegacyDailyReceivedPaymentsImportStatus =
   | "New Transaction"
   | "Already Imported"
+  | "Already Imported - Exact Reference Match"
+  | "Already Imported - Composite Match"
   | "Potential Duplicate"
   | "Reference Conflict"
   | "Unmatched Student"
@@ -130,12 +132,17 @@ export type LegacyDailyReceivedPaymentsImportSignature = {
   academicYear: string;
   amountText: string;
   billsPeriod: string;
+  compositeDuplicateKey: string;
+  fullLineFingerprint: string;
+  normalizedBills: string;
   historicalGrade: string;
   merchantReference: string;
+  paidOnCanonical: string;
   paidOn: string;
   paymentStatus: string;
   reference: string;
   studentId: string;
+  studentName: string;
 };
 
 export type LegacyDailyReceivedPaymentsImportKnownStudent = {
@@ -146,9 +153,11 @@ export type LegacyDailyReceivedPaymentsImportKnownStudent = {
 
 export type LegacyDailyReceivedPaymentsImportHistorySnapshot = {
   batchKeys: string[];
+  compositeKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
   fingerprintKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
   merchantReferenceKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
   transactionReferenceKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
+  fullLineFingerprintKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
 };
 
 export type LegacyDailyReceivedPaymentPostingStatus =
@@ -175,9 +184,13 @@ export type LegacyDailyReceivedPaymentRecord = {
   historicalGrade: string;
   importBatchId: string;
   importMode: LegacyDailyReceivedPaymentsImportMode;
+  compositeDuplicateKey: string;
   merchantReference: string;
   normalizedPaymentStatus: string;
+  normalizedBills: string;
   normalizedStudentId: string;
+  normalizedStudentName: string;
+  fullLineFingerprint: string;
   paidOn: string;
   paymentId?: number;
   paymentPeriod: string;
@@ -267,6 +280,7 @@ export type LegacyDailyReceivedPaymentBatchOutcome = {
   existingCount: number;
   fileName: string;
   importedAt: string;
+  postedAmount: number;
   paymentCount: number;
   recordCount: number;
   sourceRowCount: number;

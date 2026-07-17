@@ -56,9 +56,11 @@ type DailyReceivedPaymentsIssueResolutionRecord = {
 
 type DailyHistorySnapshotEntry = {
   batchKeys: string[];
+  compositeKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
   fingerprintKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
   merchantReferenceKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
   transactionReferenceKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
+  fullLineFingerprintKeys: Array<[string, LegacyDailyReceivedPaymentsImportSignature]>;
 };
 
 const dailyReceivedPaymentsServerSnapshot: DailyReceivedPaymentsRuntimeState = {
@@ -150,21 +152,82 @@ function formatAmountText(value: number | null) {
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
 }
 
+function normalizeReferenceKey(value: string) {
+  return normalizeText(value).toUpperCase();
+}
+
+function normalizeStudentNameKey(value: string) {
+  return normalizeText(value).toLowerCase();
+}
+
+function normalizeBillsKey(period: string, academicYear: string) {
+  return [normalizeText(period), normalizeText(academicYear)].join("|");
+}
+
+function normalizePaidOnKey(value: string) {
+  return normalizeText(value);
+}
+
 function createHistoryKey(checksum: string, signature: LegacyDailyReceivedPaymentsImportSignature) {
-  const referenceKey = signature.reference || signature.merchantReference || signature.amountText || signature.paidOn;
+  const referenceKey = signature.reference || signature.merchantReference || signature.compositeDuplicateKey || signature.fullLineFingerprint;
   return [checksum, referenceKey].join("|");
 }
 
 function createFingerprintKey(signature: LegacyDailyReceivedPaymentsImportSignature) {
   return [
     signature.studentId,
+    signature.studentName,
+    signature.normalizedBills,
+    signature.paidOnCanonical,
     signature.amountText,
-    signature.billsPeriod.toLowerCase(),
-    signature.academicYear,
-    signature.paidOn,
+    signature.reference,
+    signature.merchantReference,
     signature.paymentStatus.toLowerCase(),
     signature.historicalGrade.toLowerCase(),
   ].join("|");
+}
+
+function createCompositeDuplicateKey(signature: LegacyDailyReceivedPaymentsImportSignature) {
+  return [
+    signature.studentId,
+    signature.studentName,
+    signature.normalizedBills,
+    signature.paidOnCanonical,
+    signature.amountText,
+  ].join("|");
+}
+
+function createFullLineFingerprint(signature: LegacyDailyReceivedPaymentsImportSignature) {
+  return [
+    signature.studentId,
+    signature.studentName,
+    signature.normalizedBills,
+    signature.paidOnCanonical,
+    signature.amountText,
+    signature.reference,
+    signature.merchantReference,
+    signature.paymentStatus.toLowerCase(),
+    signature.historicalGrade.toLowerCase(),
+  ].join("|");
+}
+
+function sameSignature(left: LegacyDailyReceivedPaymentsImportSignature, right: LegacyDailyReceivedPaymentsImportSignature) {
+  return (
+    left.academicYear === right.academicYear &&
+    left.amountText === right.amountText &&
+    left.billsPeriod === right.billsPeriod &&
+    left.compositeDuplicateKey === right.compositeDuplicateKey &&
+    left.fullLineFingerprint === right.fullLineFingerprint &&
+    left.historicalGrade === right.historicalGrade &&
+    left.merchantReference === right.merchantReference &&
+    left.normalizedBills === right.normalizedBills &&
+    left.paidOn === right.paidOn &&
+    left.paidOnCanonical === right.paidOnCanonical &&
+    left.paymentStatus === right.paymentStatus &&
+    left.reference === right.reference &&
+    left.studentId === right.studentId &&
+    left.studentName === right.studentName
+  );
 }
 
 function signatureFromPaymentRecord(record: PaymentHistoryRow): LegacyDailyReceivedPaymentsImportSignature {
@@ -172,12 +235,17 @@ function signatureFromPaymentRecord(record: PaymentHistoryRow): LegacyDailyRecei
     academicYear: record.normalized.academicYear,
     amountText: record.amountText,
     billsPeriod: record.paymentPeriod,
+    compositeDuplicateKey: record.compositeDuplicateKey,
+    fullLineFingerprint: record.fullLineFingerprint,
+    normalizedBills: record.normalizedBills,
     historicalGrade: record.historicalGrade,
     merchantReference: record.merchantReference,
+    paidOnCanonical: record.paidOn,
     paidOn: record.paidOn,
     paymentStatus: record.normalizedPaymentStatus,
-    reference: record.transactionReference,
+    reference: normalizeReferenceKey(record.transactionReference),
     studentId: record.normalizedStudentId,
+    studentName: normalizeStudentNameKey(record.normalizedStudentName || record.normalized.name || record.raw.name),
   };
 }
 
@@ -190,14 +258,20 @@ function createAllocationId(batchId: string, sourceRow: number) {
 }
 
 function buildHistorySnapshotFromPayments(records: PaymentHistoryRow[]): DailyHistorySnapshotEntry {
+  const compositeKeys = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
   const transactionReferenceKeys = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
   const merchantReferenceKeys = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
   const fingerprintKeys = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
+  const fullLineFingerprintKeys = new Map<string, LegacyDailyReceivedPaymentsImportSignature>();
   const batchKeys = new Set<string>();
 
   for (const record of records) {
     const signature = signatureFromPaymentRecord(record);
+    const compositeKey = createCompositeDuplicateKey(signature);
+    const fullLineFingerprint = createFullLineFingerprint(signature);
+    compositeKeys.set(compositeKey, signature);
     fingerprintKeys.set(createFingerprintKey(signature), signature);
+    fullLineFingerprintKeys.set(fullLineFingerprint, signature);
 
     if (signature.reference) {
       transactionReferenceKeys.set(signature.reference, signature);
@@ -212,9 +286,101 @@ function buildHistorySnapshotFromPayments(records: PaymentHistoryRow[]): DailyHi
 
   return {
     batchKeys: Array.from(batchKeys),
+    compositeKeys: Array.from(compositeKeys.entries()),
     fingerprintKeys: Array.from(fingerprintKeys.entries()),
     merchantReferenceKeys: Array.from(merchantReferenceKeys.entries()),
     transactionReferenceKeys: Array.from(transactionReferenceKeys.entries()),
+    fullLineFingerprintKeys: Array.from(fullLineFingerprintKeys.entries()),
+  };
+}
+
+function signatureFromParsedDailyPaymentRow(row: LegacyDailyReceivedPaymentRecord | LegacyDailyReceivedPaymentsImportParseResult["rows"][number]) {
+  const normalizedStudentName = normalizeStudentNameKey(row.normalized.name || row.raw.name || "");
+  const normalizedBills = normalizeBillsKey(row.normalized.billsPeriod, row.normalized.academicYear);
+  const signature: LegacyDailyReceivedPaymentsImportSignature = {
+    academicYear: row.normalized.academicYear,
+    amountText: row.normalized.amount === null ? "" : formatAmountText(row.normalized.amount),
+    billsPeriod: row.normalized.billsPeriod,
+    compositeDuplicateKey: "",
+    fullLineFingerprint: "",
+    historicalGrade: row.normalized.historicalGrade,
+    merchantReference: normalizeReferenceKey(row.normalized.merchantReference),
+    normalizedBills,
+    paidOn: row.normalized.paidOn,
+    paidOnCanonical: normalizePaidOnKey(row.normalized.paidOn),
+    paymentStatus: row.normalized.paymentStatus,
+    reference: normalizeReferenceKey(row.normalized.reference),
+    studentId: row.normalized.studentId,
+    studentName: normalizedStudentName,
+  };
+
+  signature.compositeDuplicateKey = createCompositeDuplicateKey(signature);
+  signature.fullLineFingerprint = createFullLineFingerprint(signature);
+  return signature;
+}
+
+function classifyCommittedDailyPaymentDuplicate(
+  signature: LegacyDailyReceivedPaymentsImportSignature,
+  lookup: {
+    compositeKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
+    fullLineFingerprintKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
+    merchantReferenceKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
+    transactionReferenceKeys: Map<string, LegacyDailyReceivedPaymentsImportSignature>;
+  },
+) {
+  const exactMatch = signature.reference
+    ? lookup.transactionReferenceKeys.get(signature.reference) ?? lookup.merchantReferenceKeys.get(signature.merchantReference)
+    : lookup.merchantReferenceKeys.get(signature.merchantReference) ?? null;
+  const compositeMatch = lookup.compositeKeys.get(signature.compositeDuplicateKey) ?? null;
+  const fullLineMatch = lookup.fullLineFingerprintKeys.get(signature.fullLineFingerprint) ?? null;
+  const hasReference = Boolean(signature.reference || signature.merchantReference);
+
+  if (exactMatch) {
+    return sameSignature(exactMatch, signature)
+      ? {
+          classification: "Already Imported - Exact Reference Match" as const,
+          matchedSignature: exactMatch,
+        }
+      : {
+          classification: "Reference Conflict" as const,
+          matchedSignature: exactMatch,
+        };
+  }
+
+  if (!hasReference && compositeMatch) {
+    return sameSignature(compositeMatch, signature)
+      ? {
+          classification: "Already Imported - Composite Match" as const,
+          matchedSignature: compositeMatch,
+        }
+      : {
+          classification: "Potential Duplicate" as const,
+          matchedSignature: compositeMatch,
+        };
+  }
+
+  if (fullLineMatch) {
+    return sameSignature(fullLineMatch, signature)
+      ? {
+          classification: hasReference ? ("Potential Duplicate" as const) : ("Already Imported - Composite Match" as const),
+          matchedSignature: fullLineMatch,
+        }
+      : {
+          classification: "Potential Duplicate" as const,
+          matchedSignature: fullLineMatch,
+        };
+  }
+
+  if (compositeMatch) {
+    return {
+      classification: "Potential Duplicate" as const,
+      matchedSignature: compositeMatch,
+    };
+  }
+
+  return {
+    classification: null,
+    matchedSignature: null,
   };
 }
 
@@ -360,13 +526,36 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
     throw new Error("The batch contains rows that require Finance review before posting.");
   }
 
-  const { batches: existingBatches } = await loadPaymentStoreValues(db);
+  const { batches: existingBatches, payments: committedPayments } = await loadPaymentStoreValues(db);
   if (existingBatches.some((batch) => batch.fileChecksum === input.fileChecksum && batch.postingStatus === "Posted")) {
     throw new Error("This payment report has already been posted.");
   }
 
-  const recordsToPost = input.parseResult.rows.filter((row) => row.classification === "New Transaction");
   const total = input.parseResult.rows.length;
+  const committedPaymentLookups = {
+    compositeKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
+    fullLineFingerprintKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
+    merchantReferenceKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
+    transactionReferenceKeys: new Map<string, LegacyDailyReceivedPaymentsImportSignature>(),
+  };
+
+  for (const payment of committedPayments) {
+    const signature = signatureFromPaymentRecord(payment);
+    committedPaymentLookups.compositeKeys.set(signature.compositeDuplicateKey, signature);
+    committedPaymentLookups.fullLineFingerprintKeys.set(signature.fullLineFingerprint, signature);
+
+    if (signature.reference) {
+      committedPaymentLookups.transactionReferenceKeys.set(signature.reference, signature);
+    }
+
+    if (signature.merchantReference) {
+      committedPaymentLookups.merchantReferenceKeys.set(signature.merchantReference, signature);
+    }
+  }
+
+  let postedAmount = 0;
+  let skippedCommittedDuplicateCount = 0;
+  let skippedCommittedDuplicateAmount = 0;
 
   patchDailyReceivedPaymentsRuntimeState({
     error: null,
@@ -408,7 +597,7 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
       },
       input.parseResult,
       "Posting",
-      recordsToPost.length,
+      input.parseResult.summary.newRows,
     );
 
     const paymentRecords: LegacyDailyReceivedPaymentRecord[] = [];
@@ -455,21 +644,32 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
         }));
       }
 
+      const postingSignature = signatureFromParsedDailyPaymentRow(row);
+      const committedDuplicate = classifyCommittedDailyPaymentDuplicate(postingSignature, committedPaymentLookups);
+      const postingClassification = committedDuplicate.classification ?? row.classification;
+      const postingNotes = committedDuplicate.classification
+        ? [...row.notes, "Duplicate rechecked against committed payment history during posting."]
+        : row.notes;
+
       await requestToPromise(sourceRowStore.put({
         academicYear: row.normalized.academicYear,
         amount: row.normalized.amount ?? 0,
         amountText: formatAmountText(row.normalized.amount),
         batchId: input.batchId,
-        classification: row.classification,
+        classification: postingClassification,
+        compositeDuplicateKey: postingSignature.compositeDuplicateKey,
         fileChecksum: input.fileChecksum,
+        fullLineFingerprint: postingSignature.fullLineFingerprint,
         historicalGrade: row.normalized.historicalGrade,
         importBatchId: input.batchId,
         importMode: input.importMode,
-        merchantReference: row.normalized.merchantReference,
+        merchantReference: postingSignature.merchantReference,
         normalized: row.normalized,
+        normalizedBills: postingSignature.normalizedBills,
         normalizedPaymentStatus: row.normalized.paymentStatus,
         normalizedStudentId: row.normalized.studentId,
-        notes: row.notes,
+        normalizedStudentName: postingSignature.studentName,
+        notes: postingNotes,
         paidOn: row.normalized.paidOn,
         paymentPeriod: row.normalized.paymentPeriod,
         postingStatus: "Posted",
@@ -481,30 +681,39 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
         sourceRow: row.sourceRowNumber,
         sourceRowKey: createPaymentImportSourceRowKey(input.batchId, row.sourceRowNumber),
         studentMatchResult: row.studentMatchResult,
-        transactionReference: row.normalized.reference,
+        transactionReference: postingSignature.reference,
         validationResult: row.validationResult,
         warningCodes: row.warningCodes,
       } satisfies LegacyDailyReceivedPaymentRecord));
 
-      if (row.classification !== "New Transaction") {
+      if (postingClassification !== "New Transaction") {
+        if (row.classification === "New Transaction") {
+          skippedCommittedDuplicateCount += 1;
+          skippedCommittedDuplicateAmount += row.normalized.amount ?? 0;
+        }
+
         continue;
       }
 
-      const paymentId = (await requestToPromise(paymentStore.add({
+      const paymentRecord: LegacyDailyReceivedPaymentRecord = {
         academicYear: row.normalized.academicYear,
         amount: row.normalized.amount ?? 0,
         amountText: formatAmountText(row.normalized.amount),
         batchId: input.batchId,
-        classification: row.classification,
+        classification: postingClassification,
+        compositeDuplicateKey: postingSignature.compositeDuplicateKey,
         fileChecksum: input.fileChecksum,
+        fullLineFingerprint: postingSignature.fullLineFingerprint,
         historicalGrade: row.normalized.historicalGrade,
         importBatchId: input.batchId,
         importMode: input.importMode,
-        merchantReference: row.normalized.merchantReference,
+        merchantReference: postingSignature.merchantReference,
         normalized: row.normalized,
+        normalizedBills: postingSignature.normalizedBills,
         normalizedPaymentStatus: row.normalized.paymentStatus,
         normalizedStudentId: row.normalized.studentId,
-        notes: row.notes,
+        normalizedStudentName: postingSignature.studentName,
+        notes: postingNotes,
         paidOn: row.normalized.paidOn,
         paymentPeriod: row.normalized.paymentPeriod,
         postingStatus: "Posted",
@@ -515,41 +724,22 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
         sourceFilename: input.sourceFileName,
         sourceRow: row.sourceRowNumber,
         studentMatchResult: row.studentMatchResult,
-        transactionReference: row.normalized.reference,
+        transactionReference: postingSignature.reference,
         validationResult: row.validationResult,
         warningCodes: row.warningCodes,
-      } satisfies LegacyDailyReceivedPaymentRecord))) as number;
+      };
+
+      const paymentId = (await requestToPromise(paymentStore.add(paymentRecord))) as number;
 
       paymentRecords.push({
-        academicYear: row.normalized.academicYear,
-        amount: row.normalized.amount ?? 0,
-        amountText: formatAmountText(row.normalized.amount),
-        batchId: input.batchId,
-        classification: row.classification,
-        fileChecksum: input.fileChecksum,
-        historicalGrade: row.normalized.historicalGrade,
-        importBatchId: input.batchId,
-        importMode: input.importMode,
-        merchantReference: row.normalized.merchantReference,
-        normalized: row.normalized,
-        normalizedPaymentStatus: row.normalized.paymentStatus,
-        normalizedStudentId: row.normalized.studentId,
-        notes: row.notes,
-        paidOn: row.normalized.paidOn,
+        ...paymentRecord,
         paymentId,
-        paymentPeriod: row.normalized.paymentPeriod,
-        postingStatus: "Posted",
-        raw: row.raw,
-        rawBills: row.raw.Bills,
-        rawPaymentStatus: row.raw.paymentStatus,
-        rawStudentId: row.raw.studentId,
-        sourceFilename: input.sourceFileName,
-        sourceRow: row.sourceRowNumber,
-        studentMatchResult: row.studentMatchResult,
-        transactionReference: row.normalized.reference,
-        validationResult: row.validationResult,
-        warningCodes: row.warningCodes,
       });
+
+      committedPaymentLookups.transactionReferenceKeys.set(postingSignature.reference, postingSignature);
+      committedPaymentLookups.merchantReferenceKeys.set(postingSignature.merchantReference, postingSignature);
+      committedPaymentLookups.compositeKeys.set(postingSignature.compositeDuplicateKey, postingSignature);
+      committedPaymentLookups.fullLineFingerprintKeys.set(postingSignature.fullLineFingerprint, postingSignature);
 
       await requestToPromise(allocationStore.add({
         academicYear: row.normalized.academicYear,
@@ -565,6 +755,8 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
         postingStatus: "Posted",
         sourceRow: row.sourceRowNumber,
       } satisfies LegacyDailyReceivedPaymentAllocationRecord));
+
+      postedAmount += row.normalized.amount ?? 0;
     }
 
     let processed = 0;
@@ -578,16 +770,21 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
       options?.onProgress?.({ processed, step: "Writing audit records", total });
     }
 
+    batchRecord.alreadyImportedRows += skippedCommittedDuplicateCount;
+    batchRecord.alreadyImportedTotal += skippedCommittedDuplicateAmount;
+    batchRecord.newRows = paymentRecords.length;
+    batchRecord.newTotal = postedAmount;
+    batchRecord.paymentCount = paymentRecords.length;
+    batchRecord.postingStatus = "Posted";
+
     await requestToPromise(batchStore.put({
       ...batchRecord,
-      paymentCount: paymentRecords.length,
-      postingStatus: "Posted",
     }));
 
     await transactionDone(transaction);
 
     const { batches, payments } = await loadPaymentStoreValues(db);
-  const verificationSnapshot = buildHistorySnapshotFromPayments(payments);
+    const verificationSnapshot = buildHistorySnapshotFromPayments(payments);
     seedLegacyDailyReceivedPaymentsImportHistory(verificationSnapshot);
 
     const verificationPayments = await loadLegacyDailyReceivedPaymentRecordsFromIndexedDb();
@@ -616,10 +813,11 @@ export async function postLegacyDailyReceivedPaymentsBatchToIndexedDb(
     return {
       batchId: input.batchId,
       createdCount: paymentRecords.length,
-      existingCount: input.parseResult.summary.alreadyImportedRows,
+      existingCount: input.parseResult.summary.alreadyImportedRows + skippedCommittedDuplicateCount,
       fileName: input.fileName,
       importedAt: input.importedAt,
-      paymentCount: verificationPayments.length,
+      postedAmount,
+      paymentCount: paymentRecords.length,
       recordCount: input.parseResult.rows.length,
       sourceRowCount: input.parseResult.summary.sourceRows,
     } satisfies LegacyDailyReceivedPaymentBatchOutcome;

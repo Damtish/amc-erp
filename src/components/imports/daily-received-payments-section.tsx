@@ -1,9 +1,10 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { useFinanceShell } from "@/components/layout/finance-shell-context";
 import { usePrototypeDailyReceivedPaymentsStore } from "@/lib/imports/daily-received-payments-indexeddb";
+import { formatImportReportDateTime } from "@/lib/imports/export-reconciliation-report";
 import { formatBirr, formatCount } from "@/lib/format";
 import type {
   LegacyDailyReceivedPaymentsImportParseResult,
@@ -25,11 +26,6 @@ type DailyRowFilter =
   | "Unmatched Students"
   | "Reference Conflicts";
 
-type DailyRowReviewTarget = {
-  filter: DailyRowFilter;
-  rowKey: string;
-};
-
 export type DailyIssueResolution = {
   action: "Excluded from payment posting" | "Corrected amount";
   correctedAmount: number | null;
@@ -49,12 +45,36 @@ export type DailyIssueResolution = {
 type WorkflowStage = "Upload" | "Validate" | "Match" | "Review" | "Reconcile" | "Post";
 type DailyReviewState = "Reviewed" | "Needs Review" | "Deferred";
 type StatusTone = "emerald" | "amber" | "rose" | "sky" | "slate";
+type IssueResolutionAction = DailyIssueResolution["action"];
+type IssueActionSelection = IssueResolutionAction | "Ignore for now";
+
+type IssueResolutionPlan = {
+  autoReason: string;
+  displayReason: string;
+  issueLabel: string;
+  primaryAction: IssueResolutionAction;
+  primaryActionLabel: string;
+  primaryActionSummary: string;
+  showCorrectedAmount: boolean;
+};
 
 type DailyReceivedPaymentsSectionProps = {
   onPostBatch: (issueResolutions: DailyIssueResolution[]) => Promise<LegacyDailyReceivedPaymentBatchOutcome>;
   onRemoveFile: () => void;
   posting: boolean;
   result: LegacyDailyReceivedPaymentsImportParseResult;
+};
+
+export type DailyPostingReadiness = {
+  approvedTransactionCount: number;
+  amountReadyToPost: number;
+  blockingIssueCount: number;
+  blockingReasons: string[];
+  blockingRows: LegacyDailyReceivedPaymentsImportRow[];
+  excludedRowCount: number;
+  ready: boolean;
+  unresolvedBlockingRows: LegacyDailyReceivedPaymentsImportRow[];
+  unresolvedIssueCount: number;
 };
 
 function RowStat({
@@ -97,6 +117,8 @@ function StatusPill({
 function getClassificationTone(classification: LegacyDailyReceivedPaymentsImportStatus) {
   switch (classification) {
     case "Already Imported":
+    case "Already Imported - Exact Reference Match":
+    case "Already Imported - Composite Match":
       return "slate" as const;
     case "Potential Duplicate":
     case "Review Required":
@@ -139,32 +161,34 @@ function isBlockingReviewRow(row: LegacyDailyReceivedPaymentsImportRow) {
 }
 
 function getRowIssueType(row: LegacyDailyReceivedPaymentsImportRow) {
+  const plan = getIssueResolutionPlan(row);
+
   if (row.validationResult === "Error") {
-    return "Validation Error";
+    return plan.issueLabel;
   }
 
   if (row.classification === "Reference Conflict") {
-    return "Reference Conflict";
+    return plan.issueLabel;
   }
 
   if (row.classification === "Unmatched Student") {
-    return "Unmatched Student";
+    return plan.issueLabel;
   }
 
   if (row.classification === "Potential Duplicate") {
-    return "Potential Duplicate";
+    return plan.issueLabel;
   }
 
   if (row.classification === reviewRequiredClassification) {
-    return "Zero Amount";
+    return plan.issueLabel;
   }
 
   if (row.classification === "Review Required") {
-    return "Review Required";
+    return plan.issueLabel;
   }
 
   if (row.validationResult === "Warning") {
-    return "Warning";
+    return plan.issueLabel;
   }
 
   return "Review";
@@ -189,7 +213,7 @@ function matchesFilter(row: LegacyDailyReceivedPaymentsImportRow, filter: DailyR
     case "New Transactions":
       return row.classification === "New Transaction";
     case "Already Imported":
-      return row.classification === "Already Imported";
+      return row.classification.startsWith("Already Imported");
     case "Warnings":
       return row.validationResult === "Warning" && !isBlockingReviewRow(row);
     case "Review Required":
@@ -246,32 +270,191 @@ function getCurrentStatus(blockingIssueCount: number) {
   return { label: "Ready to Post", tone: "emerald" as const };
 }
 
-function getBlockingReason(issueCount: number, firstBlockingRow: LegacyDailyReceivedPaymentsImportRow | null) {
-  if (issueCount <= 0) {
-    return "";
+function getBlockingReasonForRow(row: LegacyDailyReceivedPaymentsImportRow) {
+  return getIssueResolutionPlan(row).displayReason;
+}
+
+function getIssueReasonTemplate(row: LegacyDailyReceivedPaymentsImportRow, action: IssueResolutionAction, plan = getIssueResolutionPlan(row)) {
+  if (action === "Corrected amount") {
+    if (/amount/i.test(plan.displayReason)) {
+      return "Corrected after Finance confirmed the amount.";
+    }
+
+    return "Corrected after Finance review.";
   }
 
-  if (!firstBlockingRow) {
-    return `Posting blocked: ${formatCount(issueCount)} issue${issueCount === 1 ? "" : "s"} must be fixed.`;
+  return plan.autoReason;
+}
+
+function getIssueActionLabel(action: IssueResolutionAction) {
+  return action === "Excluded from payment posting" ? "Exclude Payment" : "Save Correction";
+}
+
+function getIssueActionLoadingLabel(action: IssueActionSelection) {
+  switch (action) {
+    case "Excluded from payment posting":
+      return "Excluding...";
+    case "Corrected amount":
+      return "Updating...";
+    case "Ignore for now":
+      return "Ignoring...";
+    default:
+      return "Saving...";
+  }
+}
+
+function hasAmountMismatchNote(row: LegacyDailyReceivedPaymentsImportRow) {
+  const combinedNotes = row.notes.join(" ").toLowerCase();
+
+  return /(amount|payment).*(differs|mismatch|incorrect|should|expected)/i.test(combinedNotes);
+}
+
+function getIssueResolutionPlan(row: LegacyDailyReceivedPaymentsImportRow): IssueResolutionPlan {
+  const note = row.notes.find((entry) => entry.trim()) ?? "";
+  const amountText = row.normalized.amount === null ? "-" : formatBirr(row.normalized.amount);
+
+  if (row.normalized.amount === 0 || row.classification === reviewRequiredClassification || row.warningCodes.includes("zero-amount-review")) {
+    return {
+      autoReason: "Excluded because the amount is ETB 0.",
+      displayReason: `This payment cannot be posted because the amount is ETB 0.`,
+      issueLabel: "Amount is ETB 0",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This payment is empty and should not be posted.",
+      showCorrectedAmount: false,
+    };
   }
 
-  if (firstBlockingRow.normalized.amount === 0 || firstBlockingRow.classification === reviewRequiredClassification) {
-    return `Posting blocked: source row ${firstBlockingRow.sourceRowNumber} contains ETB 0 and must be reviewed.`;
+  if (row.warningCodes.includes("missing-references")) {
+    return {
+      autoReason: "Excluded because the transaction and merchant references are missing.",
+      displayReason: "This payment cannot be posted because the transaction reference and merchant reference are missing.",
+      issueLabel: "Missing transaction reference",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This payment is missing the references needed to post safely.",
+      showCorrectedAmount: false,
+    };
   }
 
-  if (firstBlockingRow.classification === "Unmatched Student") {
-    return `Posting blocked: source row ${firstBlockingRow.sourceRowNumber} has an unmatched student ID.`;
+  if (row.classification === "Reference Conflict") {
+    return {
+      autoReason: "Excluded because the transaction or merchant reference conflicts with another row.",
+      displayReason: note || "This payment conflicts with another transaction reference or merchant reference.",
+      issueLabel: "Reference conflict",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This payment conflicts with another posted or source row.",
+      showCorrectedAmount: false,
+    };
   }
 
-  if (firstBlockingRow.classification === "Reference Conflict") {
-    return `Posting blocked: source row ${firstBlockingRow.sourceRowNumber} has a conflicting reference.`;
+  if (row.classification === "Potential Duplicate") {
+    return {
+      autoReason: "Excluded because the payment appears to be a duplicate.",
+      displayReason: note || "This payment appears to be a duplicate of another row and should be reviewed.",
+      issueLabel: "Duplicate payment",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This row looks like a duplicate payment.",
+      showCorrectedAmount: false,
+    };
   }
 
-  if (firstBlockingRow.validationResult === "Error") {
-    return `Posting blocked: source row ${firstBlockingRow.sourceRowNumber} has a validation error.`;
+  if (row.classification === "Unmatched Student") {
+    return {
+      autoReason: "Excluded because the student ID could not be matched.",
+      displayReason: note || "This payment cannot be matched to a known student record.",
+      issueLabel: "Student does not exist",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This payment cannot be linked to a valid student.",
+      showCorrectedAmount: false,
+    };
   }
 
-  return `Posting blocked: ${formatCount(issueCount)} issue${issueCount === 1 ? "" : "s"} must be fixed.`;
+  if (hasAmountMismatchNote(row)) {
+    return {
+      autoReason: "Corrected after Finance confirmed the amount.",
+      displayReason: note || `The imported amount (${amountText}) differs from the confirmed amount.`,
+      issueLabel: "Amount mismatch",
+      primaryAction: "Corrected amount",
+      primaryActionLabel: "Save Correction",
+      primaryActionSummary: "The payment amount needs a Finance-confirmed correction.",
+      showCorrectedAmount: true,
+    };
+  }
+
+  if (row.validationResult === "Warning") {
+    return {
+      autoReason: "Excluded because the row still needs Finance review.",
+      displayReason: note || "This payment needs Finance review before posting.",
+      issueLabel: "Review required",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This payment needs a cautious review before posting.",
+      showCorrectedAmount: false,
+    };
+  }
+
+  if (row.validationResult === "Error") {
+    const validationNote = note || "This payment failed validation and must be reviewed.";
+
+    return {
+      autoReason: "Excluded because the row failed validation.",
+      displayReason: validationNote,
+      issueLabel: note ? validationNote : "Validation issue",
+      primaryAction: "Excluded from payment posting",
+      primaryActionLabel: "Exclude Payment",
+      primaryActionSummary: "This row failed validation and should not post automatically.",
+      showCorrectedAmount: false,
+    };
+  }
+
+  return {
+    autoReason: "Excluded because the row still needs Finance review.",
+    displayReason: note || "This payment needs Finance review before posting.",
+    issueLabel: "Review required",
+    primaryAction: "Excluded from payment posting",
+    primaryActionLabel: "Exclude Payment",
+    primaryActionSummary: "This payment needs a cautious review before posting.",
+    showCorrectedAmount: false,
+  };
+}
+
+export function buildDailyPostingReadiness(
+  rows: LegacyDailyReceivedPaymentsImportRow[],
+  issueResolutions: DailyIssueResolution[],
+  summary: LegacyDailyReceivedPaymentsImportParseResult["summary"],
+): DailyPostingReadiness {
+  const blockingRows = rows.filter(isBlockingPaymentIssue);
+  const resolvedRowKeys = new Set(issueResolutions.map((entry) => entry.rowKey));
+  const unresolvedBlockingRows = blockingRows.filter((row) => !resolvedRowKeys.has(getRowKey(row)));
+  const blockingReasons = unresolvedBlockingRows.map((row) => getBlockingReasonForRow(row));
+  const excludedRowCount = issueResolutions.filter((entry) => entry.action === "Excluded from payment posting").length;
+  const amountAdjustment = issueResolutions.reduce((total, entry) => {
+    if (entry.action === "Excluded from payment posting") {
+      return total - (entry.originalAmount ?? 0);
+    }
+
+    if (entry.action === "Corrected amount" && entry.correctedAmount !== null) {
+      return total + entry.correctedAmount - (entry.originalAmount ?? 0);
+    }
+
+    return total;
+  }, 0);
+
+  return {
+    approvedTransactionCount: Math.max(0, summary.processedRows - unresolvedBlockingRows.length),
+    amountReadyToPost: summary.newTotal + amountAdjustment,
+    blockingIssueCount: unresolvedBlockingRows.length,
+    blockingReasons,
+    blockingRows,
+    excludedRowCount,
+    ready: unresolvedBlockingRows.length === 0,
+    unresolvedBlockingRows,
+    unresolvedIssueCount: unresolvedBlockingRows.length,
+  };
 }
 
 function scrollToElement(elementId: string) {
@@ -312,6 +495,7 @@ export function DailyReceivedPaymentsSection({
   const [activeIssueRowKey, setActiveIssueRowKey] = useState<string | null>(null);
   const [advancedDetailsOpen, setAdvancedDetailsOpen] = useState(false);
   const [issueModalOpen, setIssueModalOpen] = useState(false);
+  const [issueMoreOptionsOpen, setIssueMoreOptionsOpen] = useState(false);
   const [issueResolutionNotice, setIssueResolutionNotice] = useState("");
   const [issueAuditTrail, setIssueAuditTrail] = useState<DailyIssueResolution[]>([]);
   const [issueResolutionDraft, setIssueResolutionDraft] = useState<{
@@ -321,6 +505,9 @@ export function DailyReceivedPaymentsSection({
     correctedAmount: "",
     reason: "",
   });
+  const [issueSelectedAction, setIssueSelectedAction] = useState<IssueResolutionAction>("Excluded from payment posting");
+  const [issueReasonTouched, setIssueReasonTouched] = useState(false);
+  const [issueSavingAction, setIssueSavingAction] = useState<IssueActionSelection | null>(null);
   const [postConfirmOpen, setPostConfirmOpen] = useState(false);
   const [postError, setPostError] = useState("");
   const [postOutcome, setPostOutcome] = useState<LegacyDailyReceivedPaymentBatchOutcome | null>(null);
@@ -380,11 +567,12 @@ export function DailyReceivedPaymentsSection({
     [allRows, selectedRowKey],
   );
 
-  const blockingIssueRows = useMemo(() => allRows.filter(isBlockingPaymentIssue), [allRows]);
-  const unresolvedBlockingIssueRows = useMemo(
-    () => blockingIssueRows.filter((row) => !issueAuditTrail.some((entry) => entry.rowKey === getRowKey(row))),
-    [blockingIssueRows, issueAuditTrail],
+  const postingReadiness = useMemo(
+    () => buildDailyPostingReadiness(allRows, issueAuditTrail, summary),
+    [allRows, issueAuditTrail, summary],
   );
+  const hasPostedOutcome = Boolean(postOutcome);
+  const unresolvedBlockingIssueRows = postingReadiness.unresolvedBlockingRows;
   const activeIssueRow = useMemo(
     () =>
       unresolvedBlockingIssueRows.find((row) => getRowKey(row) === activeIssueRowKey) ??
@@ -392,20 +580,24 @@ export function DailyReceivedPaymentsSection({
       null,
     [activeIssueRowKey, unresolvedBlockingIssueRows],
   );
-  const activeIssueIndex = activeIssueRow ? unresolvedBlockingIssueRows.findIndex((row) => getRowKey(row) === getRowKey(activeIssueRow)) : -1;
-  const firstBlockingRow = unresolvedBlockingIssueRows[0] ?? blockingIssueRows[0] ?? null;
-  const readyToPostTransactionCount = Math.max(0, summary.processedRows - blockingIssueRows.length);
-  const amountAdjustments = issueAuditTrail.reduce((total, entry) => {
-    if (entry.action === "Corrected amount" && entry.correctedAmount !== null) {
-      return total + entry.correctedAmount - (entry.originalAmount ?? 0);
-    }
-
-    return total;
-  }, 0);
-  const readyToPostAmount = summary.newTotal + amountAdjustments;
-  const isBlocked = unresolvedBlockingIssueRows.length > 0;
-  const blockingReason = getBlockingReason(unresolvedBlockingIssueRows.length, firstBlockingRow);
-  const currentStatus = getCurrentStatus(unresolvedBlockingIssueRows.length);
+  const activeIssueIndex = activeIssueRow
+    ? unresolvedBlockingIssueRows.findIndex((row) => getRowKey(row) === getRowKey(activeIssueRow))
+    : -1;
+  const activeIssuePlan = useMemo(() => (activeIssueRow ? getIssueResolutionPlan(activeIssueRow) : null), [activeIssueRow]);
+  const readyToPostTransactionCount = postingReadiness.approvedTransactionCount;
+  const readyToPostAmount = postingReadiness.amountReadyToPost;
+  const postedSourceRowCount = postOutcome?.sourceRowCount ?? summary.sourceRows;
+  const postedTransactionCount = postOutcome?.createdCount ?? readyToPostTransactionCount;
+  const postedExistingCount = postOutcome?.existingCount ?? summary.alreadyImportedRows;
+  const postedExcludedCount = hasPostedOutcome
+    ? Math.max(0, postedSourceRowCount - postedTransactionCount - postedExistingCount)
+    : postingReadiness.excludedRowCount;
+  const postedAmount = postOutcome?.postedAmount ?? readyToPostAmount;
+  const isBlocked = !postingReadiness.ready;
+  const blockingReason = postingReadiness.blockingReasons[0] ?? "";
+  const currentStatus = hasPostedOutcome
+    ? { label: "Posted", tone: "emerald" as const }
+    : getCurrentStatus(postingReadiness.blockingIssueCount);
 
   const workflowSteps: Array<{ id: WorkflowStage; label: string }> = [
     { id: "Upload", label: "Upload" },
@@ -430,31 +622,51 @@ export function DailyReceivedPaymentsSection({
     }));
   }
 
-  function openFirstIssue() {
-    const nextRow = activeIssueRow ?? unresolvedBlockingIssueRows[0] ?? blockingIssueRows[0] ?? null;
+  function initializeIssueDraft(row: LegacyDailyReceivedPaymentsImportRow) {
+    const plan = getIssueResolutionPlan(row);
 
-    if (!nextRow) {
-      return;
-    }
-
-    setActiveIssueRowKey(getRowKey(nextRow));
+    setIssueSelectedAction(plan.primaryAction);
     setIssueResolutionDraft({
       correctedAmount: "",
-      reason: "",
+      reason: plan.autoReason,
     });
+    setIssueReasonTouched(false);
+    setIssueMoreOptionsOpen(false);
     setIssueResolutionNotice("");
+  }
+
+  function openIssueForRow(row: LegacyDailyReceivedPaymentsImportRow) {
+    const rowKey = getRowKey(row);
+
+    setSelectedFilter(getReviewFilterForRow(row));
+    setSelectedRowKey(rowKey);
+    setCurrentPage(1);
+    setActiveIssueRowKey(rowKey);
+    initializeIssueDraft(row);
     setIssueModalOpen(true);
     window.requestAnimationFrame(() => {
       issueModalRef.current?.focus({ preventScroll: true });
     });
   }
 
+  function openFirstIssue() {
+    const nextRow = activeIssueRow ?? unresolvedBlockingIssueRows[0] ?? postingReadiness.blockingRows[0] ?? null;
+
+    if (!nextRow) {
+      return;
+    }
+
+    openIssueForRow(nextRow);
+  }
+
   function closeIssueModal() {
     setIssueModalOpen(false);
+    setIssueMoreOptionsOpen(false);
+    setIssueSavingAction(null);
   }
 
   function requestPostPayments() {
-    if (isBlocked || isSubmittingPost || posting || dailyStore.posting) {
+    if (hasPostedOutcome || isBlocked || isSubmittingPost || posting || dailyStore.posting) {
       return;
     }
 
@@ -463,7 +675,15 @@ export function DailyReceivedPaymentsSection({
   }
 
   async function confirmAndPostPayments() {
-    if (isBlocked || isSubmittingPost || posting || dailyStore.posting) {
+    const latestReadiness = buildDailyPostingReadiness(allRows, issueAuditTrail, summary);
+
+    if (hasPostedOutcome || isSubmittingPost || posting || dailyStore.posting) {
+      return;
+    }
+
+    if (!latestReadiness.ready) {
+      setPostConfirmOpen(false);
+      setPostError(latestReadiness.blockingReasons[0] ?? "The batch still contains blocking rows.");
       return;
     }
 
@@ -476,19 +696,14 @@ export function DailyReceivedPaymentsSection({
       setPostConfirmOpen(false);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Payments could not be posted. No payment records were saved.";
+      setPostConfirmOpen(false);
       setPostError(message);
     } finally {
       setIsSubmittingPost(false);
     }
   }
 
-  function recordIssueResolution(action: DailyIssueResolution["action"], row: LegacyDailyReceivedPaymentsImportRow) {
-    const reason = issueResolutionDraft.reason.trim();
-    if (reason.length < 10) {
-      setIssueResolutionNotice("Enter a short reason before saving.");
-      return;
-    }
-
+  async function recordIssueResolution(action: IssueResolutionAction, row: LegacyDailyReceivedPaymentsImportRow) {
     const originalAmount = row.normalized.amount ?? 0;
     const correctedAmount = action === "Corrected amount" ? Number(issueResolutionDraft.correctedAmount) : null;
 
@@ -497,50 +712,88 @@ export function DailyReceivedPaymentsSection({
       return;
     }
 
+    const plan = getIssueResolutionPlan(row);
+    const reason = issueResolutionDraft.reason.trim() || plan.autoReason;
     const resolvedAt = new Date().toISOString();
 
-    setIssueAuditTrail((current) => [
-      ...current,
-      {
-        action,
-        correctedAmount,
-        originalAmount,
-        reason,
-        reviewer: "AMC Staff / Finance Head",
-        resolvedAt,
-        rowKey: getRowKey(row),
-        sourceRowNumber: row.sourceRowNumber,
-        studentId: row.normalized.studentId || row.raw.studentId || "-",
-        studentName: row.normalized.name || row.raw.name || "-",
-        transactionReference: row.normalized.reference || row.raw.reference || "-",
-        merchantReference: row.normalized.merchantReference || row.raw.merchantReference || "-",
-        paymentDate: row.normalized.paidOn || row.raw.paidOn || "-",
-      },
-    ]);
+    setIssueSavingAction(action);
+    setIssueResolutionNotice("");
+    try {
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => resolve());
+      });
 
-    setIssueResolutionNotice("Issue resolved");
-    setIssueModalOpen(false);
-    setActiveIssueRowKey(null);
+      setIssueAuditTrail((current) => [
+        ...current,
+        {
+          action,
+          correctedAmount,
+          originalAmount,
+          reason,
+          reviewer: "AMC Staff / Finance Head",
+          resolvedAt,
+          rowKey: getRowKey(row),
+          sourceRowNumber: row.sourceRowNumber,
+          studentId: row.normalized.studentId || row.raw.studentId || "-",
+          studentName: row.normalized.name || row.raw.name || "-",
+          transactionReference: row.normalized.reference || row.raw.reference || "-",
+          merchantReference: row.normalized.merchantReference || row.raw.merchantReference || "-",
+          paymentDate: row.normalized.paidOn || row.raw.paidOn || "-",
+        },
+      ]);
+
+      setIssueResolutionNotice(
+        action === "Corrected amount" ? "Payment correction saved successfully." : "Payment excluded successfully.",
+      );
+      setIssueModalOpen(false);
+      setActiveIssueRowKey(null);
+      setIssueMoreOptionsOpen(false);
+      setIssueSelectedAction("Excluded from payment posting");
+    } finally {
+      setIssueSavingAction(null);
+    }
   }
 
-  function focusRowForReview(row: LegacyDailyReceivedPaymentsImportRow) {
-    const rowKey = getRowKey(row);
-    const reviewTarget: DailyRowReviewTarget = {
-      filter: getReviewFilterForRow(row),
-      rowKey,
-    };
+  async function ignoreIssueForNow() {
+    if (!activeIssueRow) {
+      return;
+    }
 
-    setSelectedFilter(reviewTarget.filter);
-    setSelectedRowKey(reviewTarget.rowKey);
-    setCurrentPage(1);
-    window.requestAnimationFrame(() => {
-      rowDetailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      rowDetailsSectionRef.current?.focus({ preventScroll: true });
-    });
+    setIssueSavingAction("Ignore for now");
+    try {
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => resolve());
+      });
+
+      setIssueModalOpen(false);
+      setActiveIssueRowKey(null);
+      setIssueMoreOptionsOpen(false);
+      setIssueResolutionNotice("");
+    } finally {
+      setIssueSavingAction(null);
+    }
+  }
+
+  function selectIssueAction(action: IssueResolutionAction) {
+    const row = activeIssueRow ?? unresolvedBlockingIssueRows[0] ?? postingReadiness.blockingRows[0] ?? null;
+
+    if (!row) {
+      return;
+    }
+
+    const plan = getIssueResolutionPlan(row);
+
+    setIssueSelectedAction(action);
+    setIssueMoreOptionsOpen(false);
+    setIssueResolutionDraft((current) => ({
+      ...current,
+      correctedAmount: action === "Corrected amount" ? current.correctedAmount : "",
+      reason: issueReasonTouched ? current.reason : getIssueReasonTemplate(row, action, plan),
+    }));
   }
 
   useEffect(() => {
-    if (!selectedRow) {
+    if (!selectedRow || issueModalOpen) {
       return;
     }
 
@@ -549,7 +802,7 @@ export function DailyReceivedPaymentsSection({
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [selectedRow]);
+  }, [issueModalOpen, selectedRow]);
 
   useEffect(() => {
     if (!issueModalOpen) {
@@ -569,53 +822,134 @@ export function DailyReceivedPaymentsSection({
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div className="max-w-3xl">
             <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">Daily payment report</p>
-            <h3 className="mt-2 text-2xl font-semibold text-slate-950">Simple posting summary</h3>
-            <div className="mt-4 grid gap-2 text-sm text-slate-700 sm:grid-cols-2">
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">{formatCount(summary.sourceRows)} rows read</div>
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">{formatBirr(summary.sourceTotal)} source total</div>
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3">
-                {formatCount(unresolvedBlockingIssueRows.length)} issue{unresolvedBlockingIssueRows.length === 1 ? "" : "s"} must be fixed
-              </div>
-              <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3">{formatBirr(readyToPostAmount)} ready to post</div>
+            <h3 className="mt-2 text-2xl font-semibold text-slate-950">
+              {hasPostedOutcome ? "Batch Posted Successfully" : "Simple posting summary"}
+            </h3>
+            <div className="mt-4 grid gap-2 text-sm text-slate-700 sm:grid-cols-2 xl:grid-cols-4">
+              {hasPostedOutcome ? (
+                <>
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-emerald-700">Batch Status</p>
+                    <p className="mt-1 text-lg font-semibold text-emerald-900">Posted</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Source Rows</p>
+                    <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(postedSourceRowCount)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Transactions Posted</p>
+                    <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(postedTransactionCount)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Already Existing</p>
+                    <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(postedExistingCount)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Excluded Rows</p>
+                    <p className="mt-1 text-lg font-semibold text-slate-950">{formatCount(postedExcludedCount)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-emerald-700">Posted Amount</p>
+                    <p className="mt-1 text-lg font-semibold text-emerald-900">{formatBirr(postedAmount)}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Batch ID</p>
+                    <p className="mt-1 break-all text-sm font-semibold text-slate-950">{postOutcome?.batchId ?? "-"}</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                    <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Posted Time</p>
+                    <p className="mt-1 text-sm font-semibold text-slate-950">
+                      {postOutcome ? formatImportReportDateTime(new Date(postOutcome.importedAt)) : "-"}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">{formatCount(summary.sourceRows)} rows read</div>
+                  <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">{formatBirr(summary.sourceTotal)} source total</div>
+                  <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3">
+                    {formatCount(postingReadiness.blockingIssueCount)} issue{postingReadiness.blockingIssueCount === 1 ? "" : "s"} must be fixed
+                  </div>
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3">{formatBirr(readyToPostAmount)} ready to post</div>
+                </>
+              )}
             </div>
             <p className="mt-4 text-sm text-slate-600">
-              {formatCount(summary.warningRows)} source values were standardized automatically.{" "}
-              <button
-                type="button"
-                onClick={() => setAdvancedDetailsOpen(true)}
-                className="font-semibold text-amber-800 underline decoration-amber-300 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-              >
-                View details
-              </button>
+              {hasPostedOutcome ? (
+                <>
+                  This payment report has been posted successfully.{" "}
+                  <button
+                    type="button"
+                    onClick={() => scrollToElement("daily-payment-history")}
+                    className="font-semibold text-emerald-800 underline decoration-emerald-300 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/70"
+                  >
+                    View posted batch history
+                  </button>
+                </>
+              ) : (
+                <>
+                  {formatCount(summary.warningRows)} source values were standardized automatically.{" "}
+                  <button
+                    type="button"
+                    onClick={() => setAdvancedDetailsOpen(true)}
+                    className="font-semibold text-amber-800 underline decoration-amber-300 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                  >
+                    View details
+                  </button>
+                </>
+              )}
             </p>
           </div>
 
           <div className="flex flex-wrap gap-2 lg:justify-end">
-            <button
-              type="button"
-              onClick={openFirstIssue}
-              disabled={unresolvedBlockingIssueRows.length === 0}
-              className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-            >
-              {unresolvedBlockingIssueRows.length > 0
-                ? `Fix ${formatCount(unresolvedBlockingIssueRows.length)} Issue`
-                : "All Issues Resolved"}
-            </button>
-            <button
-              type="button"
-              onClick={() => scrollToElement("upload-source-file-heading")}
-              className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-            >
-              Replace File
-            </button>
-            <button
-              type="button"
-              onClick={onRemoveFile}
-              disabled={posting || isBlocked}
-              className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-            >
-              Remove File
-            </button>
+            {hasPostedOutcome ? (
+              <>
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center justify-center rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800 opacity-100 focus-visible:outline-none"
+                >
+                  âœ“ Payments Posted
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRemoveFile();
+                  }}
+                  className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                >
+                  Upload Another Payment Report
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={openFirstIssue}
+                  disabled={postingReadiness.unresolvedBlockingRows.length === 0}
+                  className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                >
+                  {postingReadiness.unresolvedBlockingRows.length > 0
+                    ? `Fix ${formatCount(postingReadiness.unresolvedBlockingRows.length)} Issue`
+                    : "All Issues Resolved"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollToElement("upload-source-file-heading")}
+                  className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                >
+                  Replace File
+                </button>
+                <button
+                  type="button"
+                  onClick={onRemoveFile}
+                  disabled={posting || isBlocked}
+                  className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                >
+                  Remove File
+                </button>
+              </>
+            )}
           </div>
         </div>
       </section>
@@ -638,32 +972,79 @@ export function DailyReceivedPaymentsSection({
               <p className="mt-1 text-lg">{currentStatus.label}</p>
             </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
-              <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Transactions ready</p>
-              <p className="mt-1 text-2xl font-semibold text-slate-950">{formatCount(readyToPostTransactionCount)}</p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
-              <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Amount ready to post</p>
-              <p className="mt-1 text-2xl font-semibold text-slate-950">{formatBirr(readyToPostAmount)}</p>
-            </div>
+            {hasPostedOutcome ? (
+              <>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Transactions posted</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-950">{formatCount(postedTransactionCount)}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Posted amount</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-950">{formatBirr(postedAmount)}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Already existing</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-950">{formatCount(postedExistingCount)}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Excluded rows</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-950">{formatCount(postedExcludedCount)}</p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Transactions ready</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-950">{formatCount(readyToPostTransactionCount)}</p>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">Amount ready to post</p>
+                  <p className="mt-1 text-2xl font-semibold text-slate-950">{formatBirr(readyToPostAmount)}</p>
+                </div>
+              </>
+            )}
           </div>
 
           <div className="flex flex-col gap-2 lg:max-w-xl lg:items-end">
-            {isBlocked ? (
+            {hasPostedOutcome ? (
+              <p className="max-w-xl text-sm text-emerald-700">
+                Batch ID {postOutcome?.batchId ?? "-"} posted at {postOutcome ? formatImportReportDateTime(new Date(postOutcome.importedAt)) : "-"}.
+              </p>
+            ) : isBlocked ? (
               <p className="max-w-xl text-sm font-medium text-rose-700">{blockingReason}</p>
             ) : (
               <p className="max-w-xl text-sm text-slate-600">Ready to post the approved payment transactions.</p>
             )}
 
-            <button
-              type="button"
-              onClick={requestPostPayments}
-              disabled={isSubmittingPost || posting || dailyStore.posting || isBlocked}
-              className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-            >
-              {isSubmittingPost || posting || dailyStore.posting ? "Posting..." : "Post Payments"}
-            </button>
+            {hasPostedOutcome ? (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center justify-center rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-3 text-sm font-semibold text-emerald-800 opacity-100 focus-visible:outline-none"
+                >
+                  ✓ Payments Posted
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRemoveFile();
+                  }}
+                  className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                >
+                  Upload Another Payment Report
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={requestPostPayments}
+                disabled={isSubmittingPost || posting || dailyStore.posting || isBlocked}
+                className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+              >
+                {isSubmittingPost || posting || dailyStore.posting ? "Preparing..." : "Post Payments"}
+              </button>
+            )}
           </div>
         </div>
         {issueResolutionNotice ? (
@@ -674,11 +1055,6 @@ export function DailyReceivedPaymentsSection({
         {postError ? (
           <p className="mt-2 text-sm font-medium text-rose-700" aria-live="assertive">
             {postError}
-          </p>
-        ) : null}
-      {postOutcome ? (
-          <p className="mt-2 text-sm font-medium text-emerald-700" aria-live="polite">
-            Payments posted successfully. {formatCount(postOutcome.createdCount)} transactions created.
           </p>
         ) : null}
       </section>
@@ -703,15 +1079,16 @@ export function DailyReceivedPaymentsSection({
                   Post {formatCount(readyToPostTransactionCount)} payment transactions totaling {formatBirr(readyToPostAmount)}?
                 </h3>
                 <p className="mt-2 text-sm text-slate-600">
-                  Transactions: {formatCount(readyToPostTransactionCount)} · Amount: {formatBirr(readyToPostAmount)} · Excluded rows:{" "}
-                  {formatCount(issueAuditTrail.filter((entry) => entry.action === "Excluded from payment posting").length)} · Batch date range:{" "}
-                  {summary.paymentDateRangeStart || "-"} to {summary.paymentDateRangeEnd || "-"} · Finance user: {generatedBy || userRole}
+                  Transactions: {formatCount(readyToPostTransactionCount)} Â· Amount: {formatBirr(readyToPostAmount)} Â· Excluded rows:{" "}
+                  {formatCount(postingReadiness.excludedRowCount)} Â· Batch date range:{" "}
+                  {summary.paymentDateRangeStart || "-"} to {summary.paymentDateRangeEnd || "-"} Â· Finance user: {generatedBy || userRole}
                 </p>
               </div>
               <button
                 type="button"
+                disabled={isSubmittingPost || posting || dailyStore.posting}
                 onClick={() => setPostConfirmOpen(false)}
-                className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
               >
                 Cancel
               </button>
@@ -731,8 +1108,9 @@ export function DailyReceivedPaymentsSection({
             <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 type="button"
+                disabled={isSubmittingPost || posting || dailyStore.posting}
                 onClick={() => setPostConfirmOpen(false)}
-                className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
               >
                 Cancel
               </button>
@@ -744,7 +1122,7 @@ export function DailyReceivedPaymentsSection({
                 disabled={isSubmittingPost || posting || dailyStore.posting}
                 className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
               >
-                {isSubmittingPost || posting || dailyStore.posting ? "Posting..." : "Confirm and Post"}
+                {isSubmittingPost || posting || dailyStore.posting ? "Preparing..." : "Confirm and Post"}
               </button>
             </div>
           </div>
@@ -965,7 +1343,7 @@ export function DailyReceivedPaymentsSection({
                     <StatusPill tone={getClassificationTone(row.classification)}>{row.classification}</StatusPill>
                     <button
                       type="button"
-                      onClick={() => focusRowForReview(row)}
+                      onClick={() => openIssueForRow(row)}
                       className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
                     >
                       View and Resolve
@@ -1077,7 +1455,7 @@ export function DailyReceivedPaymentsSection({
               disabled={isSubmittingPost || posting || dailyStore.posting || isBlocked}
               className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
             >
-              {isSubmittingPost || posting || dailyStore.posting ? "Posting..." : "Post Daily Received Payments"}
+              {isSubmittingPost || posting || dailyStore.posting ? "Preparing..." : "Post Daily Received Payments"}
             </button>
           </div>
         </div>
@@ -1301,7 +1679,7 @@ export function DailyReceivedPaymentsSection({
         </div>
       </details>
 
-      {issueModalOpen && activeIssueRow ? (
+      {issueModalOpen && activeIssueRow && activeIssuePlan ? (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/70 p-4"
           role="presentation"
@@ -1310,21 +1688,19 @@ export function DailyReceivedPaymentsSection({
           <div
             ref={issueModalRef}
             tabIndex={-1}
-            className="w-full max-w-3xl rounded-[1.75rem] border border-slate-200 bg-white p-5 shadow-2xl outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+            className="w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-[1.75rem] border border-slate-200 bg-white p-5 shadow-2xl outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
             role="dialog"
             aria-modal="true"
-            aria-label="Payment amount is zero"
+            aria-label={`${activeIssuePlan.issueLabel} for ${activeIssueRow.normalized.name || "selected payment"}`}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-[0.32em] text-amber-700">
-                  Issue {activeIssueIndex + 1} of {unresolvedBlockingIssueRows.length || 1}
+                  Issue {activeIssueIndex + 1} of {postingReadiness.unresolvedBlockingRows.length || 1}
                 </p>
-                <h3 className="mt-2 text-2xl font-semibold text-slate-950">Payment amount is zero</h3>
-                <p className="mt-2 text-sm text-slate-600">
-                  This row cannot be posted as a payment because its amount is ETB 0.
-                </p>
+                <h3 className="mt-2 text-2xl font-semibold text-slate-950">Problem</h3>
+                <p className="mt-2 text-sm text-slate-600">The row below needs one clear Finance action before posting can continue.</p>
               </div>
               <button
                 type="button"
@@ -1335,68 +1711,147 @@ export function DailyReceivedPaymentsSection({
               </button>
             </div>
 
-            <div className="mt-5 grid gap-3 sm:grid-cols-2">
-              <RowDetailsCard label="Student" value={activeIssueRow.normalized.name || activeIssueRow.raw.name || "-"} />
-              <RowDetailsCard label="Student ID" value={activeIssueRow.normalized.studentId || activeIssueRow.raw.studentId || "-"} />
-              <RowDetailsCard label="Source row" value={String(activeIssueRow.sourceRowNumber)} />
-              <RowDetailsCard label="Payment date" value={activeIssueRow.normalized.paidOn || activeIssueRow.raw.paidOn || "-"} />
-              <RowDetailsCard label="Transaction reference" value={activeIssueRow.normalized.reference || activeIssueRow.raw.reference || "-"} />
-              <RowDetailsCard label="Merchant reference" value={activeIssueRow.normalized.merchantReference || activeIssueRow.raw.merchantReference || "-"} />
-              <RowDetailsCard label="Raw source amount" value={formatBirr(activeIssueRow.normalized.amount ?? 0)} />
-              <RowDetailsCard label="Current issue" value={getRowIssueType(activeIssueRow)} />
+            <div className="mt-5 rounded-3xl border border-rose-200 bg-rose-50/70 p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-semibold uppercase tracking-[0.24em] text-rose-700">Problem</p>
+                <span className="rounded-full border border-rose-200 bg-white px-3 py-1 text-xs font-semibold text-rose-800">
+                  {activeIssuePlan.issueLabel}
+                </span>
+              </div>
+
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <RowDetailsCard label="Student" value={activeIssueRow.normalized.name || activeIssueRow.raw.name || "-"} />
+                <RowDetailsCard label="Student ID" value={activeIssueRow.normalized.studentId || activeIssueRow.raw.studentId || "-"} />
+                <RowDetailsCard label="Payment" value={activeIssueRow.normalized.amount === null ? "-" : formatBirr(activeIssueRow.normalized.amount)} />
+                <RowDetailsCard label="Current issue" value={activeIssuePlan.issueLabel} />
+                <div className="sm:col-span-2 rounded-2xl border border-rose-200 bg-white p-4">
+                  <p className="text-xs font-semibold uppercase tracking-[0.18em] text-rose-700">Reason</p>
+                  <p className="mt-2 text-sm leading-6 text-slate-800">{activeIssuePlan.displayReason}</p>
+                </div>
+              </div>
             </div>
 
-            <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4">
-              <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Actions</p>
-              <div className="mt-4 grid gap-4 lg:grid-cols-2">
-                <label className="block">
-                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">Reason</span>
-                  <textarea
-                    value={issueResolutionDraft.reason}
-                    onChange={(event) => setIssueResolutionDraft((current) => ({ ...current, reason: event.target.value }))}
-                    rows={4}
-                    className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-                    placeholder="Explain why you are excluding or correcting this row."
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">Corrected amount</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    value={issueResolutionDraft.correctedAmount}
-                    onChange={(event) => setIssueResolutionDraft((current) => ({ ...current, correctedAmount: event.target.value }))}
-                    className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-                    placeholder="Only use when Finance confirms a corrected amount."
-                  />
-                  <p className="mt-2 text-xs text-slate-500">Leave blank unless the source amount should be corrected.</p>
-                </label>
+            <div className="mt-5 rounded-3xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Recommended Action</p>
+                  <h4 className="mt-2 text-xl font-semibold text-slate-950">{activeIssuePlan.primaryActionLabel}</h4>
+                  <p className="mt-1 text-sm text-slate-600">{activeIssuePlan.primaryActionSummary}</p>
+                </div>
+                <span className="inline-flex self-start rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
+                  Recommended
+                </span>
               </div>
 
               <div className="mt-4 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => recordIssueResolution("Excluded from payment posting", activeIssueRow)}
-                  className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                  onClick={() => {
+                    void recordIssueResolution(issueSelectedAction, activeIssueRow);
+                  }}
+                  disabled={Boolean(issueSavingAction) || (issueSelectedAction === "Corrected amount" && (!issueResolutionDraft.correctedAmount.trim() || !Number.isFinite(Number(issueResolutionDraft.correctedAmount)) || Number(issueResolutionDraft.correctedAmount) <= 0))}
+                  className="inline-flex items-center justify-center rounded-2xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
                 >
-                  Exclude from payment posting
+                  {issueSavingAction === issueSelectedAction ? getIssueActionLoadingLabel(issueSelectedAction) : getIssueActionLabel(issueSelectedAction)}
                 </button>
                 <button
                   type="button"
-                  onClick={() => recordIssueResolution("Corrected amount", activeIssueRow)}
-                  className="inline-flex items-center justify-center rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900 transition hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                  onClick={() => setIssueMoreOptionsOpen((current) => !current)}
+                  disabled={Boolean(issueSavingAction)}
+                  className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
                 >
-                  Correct the amount
-                </button>
-                <button
-                  type="button"
-                  onClick={closeIssueModal}
-                  className="inline-flex items-center justify-center rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
-                >
-                  Leave unresolved
+                  More Options
                 </button>
               </div>
+
+              {issueMoreOptionsOpen ? (
+                <div className="mt-4 grid gap-2 sm:grid-cols-3">
+                  <button
+                    type="button"
+                    onClick={() => selectIssueAction("Corrected amount")}
+                    disabled={Boolean(issueSavingAction)}
+                    className={`rounded-2xl border px-4 py-3 text-left text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70 ${
+                      issueSelectedAction === "Corrected amount"
+                        ? "border-amber-300 bg-amber-50 text-amber-900"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Correct Amount
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectIssueAction("Excluded from payment posting")}
+                    disabled={Boolean(issueSavingAction)}
+                    className={`rounded-2xl border px-4 py-3 text-left text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70 ${
+                      issueSelectedAction === "Excluded from payment posting"
+                        ? "border-slate-950 bg-slate-950 text-white"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    Exclude Payment
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void ignoreIssueForNow();
+                    }}
+                    disabled={Boolean(issueSavingAction)}
+                    className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-left text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                  >
+                    {issueSavingAction === "Ignore for now" ? getIssueActionLoadingLabel("Ignore for now") : "Ignore for now"}
+                  </button>
+                </div>
+              ) : null}
+
+              {issueSelectedAction === "Corrected amount" ? (
+                <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50/70 p-4">
+                  <label className="block">
+                    <span className="text-xs font-semibold uppercase tracking-[0.18em] text-amber-900">Corrected amount</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={issueResolutionDraft.correctedAmount}
+                      onChange={(event) =>
+                        setIssueResolutionDraft((current) => ({ ...current, correctedAmount: event.target.value }))
+                      }
+                      className="mt-2 w-full rounded-2xl border border-amber-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                      placeholder="Enter the corrected amount."
+                    />
+                    <p className="mt-2 text-xs text-amber-900/80">This field appears only when Correct Amount is selected.</p>
+                  </label>
+                </div>
+              ) : null}
+
+              <label className="mt-4 block">
+                <span className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-500">Reason</span>
+                <textarea
+                  value={issueResolutionDraft.reason}
+                  onChange={(event) => {
+                    setIssueReasonTouched(true);
+                    setIssueResolutionDraft((current) => ({ ...current, reason: event.target.value }));
+                  }}
+                  rows={3}
+                  className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-900 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                  placeholder="Reason will auto-fill, but you can edit it."
+                />
+              </label>
+
+              <details className="mt-4 rounded-2xl border border-slate-200 bg-white p-4">
+                <summary className="cursor-pointer list-none text-sm font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70">
+                  Advanced details
+                </summary>
+                <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                  <RowDetailsCard label="Source row" value={String(activeIssueRow.sourceRowNumber)} />
+                  <RowDetailsCard label="Transaction reference" value={activeIssueRow.normalized.reference || activeIssueRow.raw.reference || "-"} />
+                  <RowDetailsCard label="Merchant reference" value={activeIssueRow.normalized.merchantReference || activeIssueRow.raw.merchantReference || "-"} />
+                  <RowDetailsCard label="Duplicate key" value={activeIssueRow.duplicateKey} />
+                  <RowDetailsCard label="Validation result" value={activeIssueRow.validationResult} />
+                  <RowDetailsCard label="Classification" value={activeIssueRow.classification} />
+                  <RowDetailsCard label="Warnings" value={activeIssueRow.warningCodes.length ? activeIssueRow.warningCodes.join(", ") : "None"} />
+                  <RowDetailsCard label="Audit metadata" value="Reviewer and timestamp will be stored when this issue is saved." />
+                </div>
+              </details>
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
                 <div className="flex flex-wrap gap-2">
@@ -1404,10 +1859,10 @@ export function DailyReceivedPaymentsSection({
                     type="button"
                     onClick={() => {
                       if (activeIssueIndex > 0) {
-                        setActiveIssueRowKey(getRowKey(unresolvedBlockingIssueRows[activeIssueIndex - 1]));
+                        openIssueForRow(postingReadiness.unresolvedBlockingRows[activeIssueIndex - 1]);
                       }
                     }}
-                    disabled={activeIssueIndex <= 0}
+                    disabled={activeIssueIndex <= 0 || Boolean(issueSavingAction)}
                     className="rounded-2xl border border-slate-200 bg-white px-4 py-2 font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
                   >
                     Previous
@@ -1415,11 +1870,11 @@ export function DailyReceivedPaymentsSection({
                   <button
                     type="button"
                     onClick={() => {
-                      if (activeIssueIndex >= 0 && activeIssueIndex < unresolvedBlockingIssueRows.length - 1) {
-                        setActiveIssueRowKey(getRowKey(unresolvedBlockingIssueRows[activeIssueIndex + 1]));
+                      if (activeIssueIndex >= 0 && activeIssueIndex < postingReadiness.unresolvedBlockingRows.length - 1) {
+                        openIssueForRow(postingReadiness.unresolvedBlockingRows[activeIssueIndex + 1]);
                       }
                     }}
-                    disabled={activeIssueIndex < 0 || activeIssueIndex >= unresolvedBlockingIssueRows.length - 1}
+                    disabled={activeIssueIndex < 0 || activeIssueIndex >= postingReadiness.unresolvedBlockingRows.length - 1 || Boolean(issueSavingAction)}
                     className="rounded-2xl border border-slate-200 bg-white px-4 py-2 font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
                   >
                     Next
@@ -1427,18 +1882,6 @@ export function DailyReceivedPaymentsSection({
                 </div>
                 <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Audit: batch, row, reason, reviewer, and timestamp will be retained.</p>
               </div>
-
-              <details className="mt-4 rounded-2xl border border-slate-200 bg-white p-4">
-                <summary className="cursor-pointer list-none text-sm font-semibold text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70">
-                  Advanced details
-                </summary>
-                <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                  <RowDetailsCard label="Row key" value={getRowKey(activeIssueRow)} />
-                  <RowDetailsCard label="Issue type" value={getRowIssueType(activeIssueRow)} />
-                  <RowDetailsCard label="Validation result" value={activeIssueRow.validationResult} />
-                  <RowDetailsCard label="Classification" value={activeIssueRow.classification} />
-                </div>
-              </details>
             </div>
           </div>
         </div>
@@ -1533,7 +1976,7 @@ export function DailyReceivedPaymentsSection({
                 <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Warnings and audit information</p>
                 <div className="mt-3 grid gap-3">
                   <RowDetailsCard label="Warnings" value={selectedRow.warningCodes.length ? selectedRow.warningCodes.join(", ") : "None"} />
-                  <RowDetailsCard label="Notes" value={selectedRow.notes.length ? selectedRow.notes.join(" • ") : "No notes."} />
+                  <RowDetailsCard label="Notes" value={selectedRow.notes.length ? selectedRow.notes.join(" â€¢ ") : "No notes."} />
                   <RowDetailsCard label="Source Row Number" value={String(selectedRow.sourceRowNumber)} />
                   <RowDetailsCard label="Student matched" value={selectedRow.studentMatched ? "Yes" : "No"} />
                 </div>
